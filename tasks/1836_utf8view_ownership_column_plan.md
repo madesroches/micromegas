@@ -35,8 +35,7 @@ so `Utf8View` is safe to accept. This plan accepts it for both `audience` and `p
 2. Update both error messages to name the accepted set (`Utf8, Utf8View, or Dictionary(_, Utf8)`).
    Give the `process_id` error a projection hint like the `audience` one has, e.g.
    `project it as e.g. CAST(process_id AS VARCHAR)`.
-3. Update the `check_audience_reachable` comments, and add a short *why* comment on
-   `is_stringy`: `Utf8View` is allowed because every `OwnershipRewrite` branch casts a
+3. Add a short *why* comment on `is_stringy`: `Utf8View` is allowed because every `OwnershipRewrite` branch casts a
    non-`Utf8` ownership column to `Utf8`.
 4. Reword the comment at `ownership_rewrite.rs:237-244`. It says every audience-carrying view's
    column is `Dictionary(Int32, Utf8)`, that the bare-column arm is "kept for a future view that
@@ -50,10 +49,12 @@ definitions become valid. There is no change to storage or `SCHEMA_VERSION`.
 ## Implementation Steps
 
 1. `rust/analytics/src/lakehouse/view_definition.rs`: widen `is_stringy`, reword both errors, add
-   the `process_id` hint.
-2. `rust/analytics/tests/view_definition_validation_tests.rs`: add the regression tests below.
-3. `rust/analytics/tests/ownership_rewrite_public_view_set_tests.rs`: add a small audience-carrying
-   test view (its own `View` impl, or a parameterized one) whose `audience` field is `Utf8View`.
+   the `process_id` hint and the `is_stringy` why-comment (Design 1-3).
+2. `rust/analytics/src/lakehouse/ownership_rewrite.rs`: reword the type comment (Design 4).
+3. `rust/analytics/tests/view_definition_validation_tests.rs`: add the regression tests below.
+4. `rust/analytics/tests/ownership_rewrite_public_view_set_tests.rs`: generalize `ProcessIdOnlyView`
+   into a view built from a view-set name and a schema, and register one more instance in
+   `make_test_view_factory` with `Field::new("audience", DataType::Utf8View, false)`.
    Add a test that it plans and optimizes to a Filter containing `CAST(... AS Utf8)` and no
    `LeftSemi Join`. This exercises `audience_column_predicate`, the branch that depends on the
    column type.
