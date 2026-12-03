@@ -25,7 +25,7 @@
     "@grafana/eslint-config": "^9.0.0",
     "@grafana/plugin-e2e": "^3.10.0",
     "@grafana/tsconfig": "^2.2.0",
-    "@playwright/test": "^1.52.0",
+    "@playwright/test": "^1.65.2",
     "@stylistic/eslint-plugin-ts": "^2.9.0",
     "@swc/core": "^1.2.144",
     "@swc/helpers": "^0.5.17",
