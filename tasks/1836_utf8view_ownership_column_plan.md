@@ -55,8 +55,9 @@ definitions become valid. There is no change to storage or `SCHEMA_VERSION`.
 4. `rust/analytics/tests/ownership_rewrite_public_view_set_tests.rs`: generalize `ProcessIdOnlyView`
    into a view built from a view-set name and a schema, and register one more instance in
    `make_test_view_factory` with `Field::new("audience", DataType::Utf8View, false)`.
-   Add a test that it plans and optimizes to a Filter containing `CAST(... AS Utf8)` and no
-   `LeftSemi Join`. This exercises `audience_column_predicate`, the branch that depends on the
+   Add a test that the injected cast is folded into a native `audience = Utf8View(...)`
+   comparison (the optimizer simplifies the one-item IN list to `=` and `unwrap_cast_in_comparison`
+   removes the cast): the optimized plan has that Filter and no `LeftSemi Join`. This exercises `audience_column_predicate`, the branch that depends on the
    column type.
 
 ## Files to Modify
@@ -94,8 +95,8 @@ is pure planning, so a unit test reproduces the bug that was seen in the wild ex
 - A definition projecting `CAST(max(audience) AS VARCHAR) AS audience` is accepted.
 - The existing wrong-type tests (`1 as audience`, etc.) still reject. Assert the `process_id`
   error text now carries the hint, using an integer-typed `process_id` definition.
-- Ownership rewrite: the `Utf8View` audience view plans with a cast column Filter and no
-  `LeftSemi Join` (step 3).
+- Ownership rewrite: the `Utf8View` audience view plans with the injected cast folded into a
+  native `audience = Utf8View(...)` Filter and no `LeftSemi Join` (step 4).
 
 ## Open Questions
 
