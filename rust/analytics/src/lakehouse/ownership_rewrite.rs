@@ -234,14 +234,15 @@ impl OwnershipRewrite {
     /// the same way (see `view_definition.rs`).
     fn audience_column_predicate(&self, table_name: &TableReference, field: &Field) -> Expr {
         let raw = Expr::Column(Column::new(Some(table_name.clone()), "audience"));
-        // This rule runs after DataFusion's own TypeCoercion pass, so the Dictionary(Int32, Utf8)
-        // column every audience-carrying view carries must be cast to compare against Utf8
-        // literals. The cast is not a pruning barrier: `PruningPredicate` rewrites `cast(col) op
-        // lit` by applying the same cast to the column's min/max statistics
-        // (`datafusion-pruning`'s `rewrite_expr_to_prunable`), and a Dictionary -> Utf8 cast is on
-        // its supported list (`verify_support_type_for_prune` unwraps dictionaries), with `IN`
-        // lists up to 20 items expanded to such comparisons. The bare-column arm below is
-        // therefore just a no-op-cast skip, kept for a future view that carries plain `Utf8`.
+        // This rule runs after DataFusion's own TypeCoercion pass, so any non-`Utf8` column
+        // (`Dictionary(Int32, Utf8)` on the built-in views; `Utf8View` or a dictionary on a DDL
+        // view) must be cast to compare against `Utf8` literals. The cast is not a pruning
+        // barrier: `PruningPredicate` rewrites `cast(col) op lit` by applying the same cast to the
+        // column's min/max statistics (`datafusion-pruning`'s `rewrite_expr_to_prunable`).
+        // `verify_support_type_for_prune` accepts the dictionary -> Utf8 cast by unwrapping the
+        // dictionary and the `Utf8View` -> Utf8 cast as a string-to-string cast, with `IN` lists
+        // up to 20 items expanded to such comparisons. The bare-column arm below only skips a
+        // no-op cast for a column that is already plain `Utf8`.
         let lhs = if field.data_type() == &DataType::Utf8 {
             raw
         } else {

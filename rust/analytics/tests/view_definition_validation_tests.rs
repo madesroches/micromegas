@@ -159,6 +159,71 @@ async fn definition_with_process_id_only_is_accepted() {
 }
 
 #[tokio::test]
+async fn definition_with_utf8view_process_id_is_accepted() {
+    let lakehouse = make_offline_lakehouse_context().await;
+    let factory = Arc::new(make_base_factory(&lakehouse));
+    let d = def(
+        "my_view",
+        "SELECT date_bin('1 minute', time) as time_bin, \
+                CAST(process_id AS VARCHAR) AS process_id, count(*) as count \
+         FROM log_entries \
+         WHERE insert_time >= '{begin}' AND insert_time < '{end}' \
+         GROUP BY time_bin, process_id",
+        VALID_COUNT_SRC,
+        "SELECT time_bin, process_id, sum(count) as count FROM {source} \
+         GROUP BY time_bin, process_id",
+        2500,
+    );
+    try_validate(&lakehouse, factory, &d)
+        .await
+        .expect("a `CAST(process_id AS VARCHAR)` definition must be accepted");
+}
+
+#[tokio::test]
+async fn definition_with_utf8view_audience_is_accepted() {
+    let lakehouse = make_offline_lakehouse_context().await;
+    let factory = Arc::new(make_base_factory(&lakehouse));
+    let d = def(
+        "my_view",
+        "SELECT date_bin('1 minute', time) as time_bin, \
+                CAST(max(audience) AS VARCHAR) AS audience, count(*) as count \
+         FROM log_entries \
+         WHERE insert_time >= '{begin}' AND insert_time < '{end}' \
+         GROUP BY time_bin",
+        VALID_COUNT_SRC,
+        "SELECT time_bin, CAST(max(audience) AS VARCHAR) AS audience, sum(count) as count \
+         FROM {source} GROUP BY time_bin",
+        2500,
+    );
+    try_validate(&lakehouse, factory, &d)
+        .await
+        .expect("a `CAST(max(audience) AS VARCHAR)` definition must be accepted");
+}
+
+#[tokio::test]
+async fn wrong_typed_process_id_error_carries_a_projection_hint() {
+    let lakehouse = make_offline_lakehouse_context().await;
+    let factory = Arc::new(make_base_factory(&lakehouse));
+    let d = def(
+        "my_view",
+        "SELECT date_bin('1 minute', time) as time_bin, 1 as process_id, count(*) as count \
+         FROM log_entries \
+         WHERE insert_time >= '{begin}' AND insert_time < '{end}' \
+         GROUP BY time_bin",
+        VALID_COUNT_SRC,
+        "SELECT time_bin, process_id, sum(count) as count FROM {source} \
+         GROUP BY time_bin, process_id",
+        2500,
+    );
+    let err = try_validate(&lakehouse, factory, &d)
+        .await
+        .expect_err("an integer `process_id` must be rejected");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("'process_id'"), "got: {msg}");
+    assert!(msg.contains("CAST(process_id AS VARCHAR)"), "got: {msg}");
+}
+
+#[tokio::test]
 async fn definition_with_neither_audience_nor_process_id_is_rejected() {
     let lakehouse = make_offline_lakehouse_context().await;
     let factory = Arc::new(make_base_factory(&lakehouse));

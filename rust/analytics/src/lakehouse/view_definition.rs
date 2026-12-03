@@ -193,8 +193,10 @@ pub async fn build_sql_batch_view(
     }
 }
 
+/// `Utf8View` is allowed because SQL `VARCHAR` casts produce it, and every `OwnershipRewrite`
+/// branch casts a non-`Utf8` ownership column to `Utf8` before comparing.
 fn is_stringy(dt: &DataType) -> bool {
-    matches!(dt, DataType::Utf8)
+    matches!(dt, DataType::Utf8 | DataType::Utf8View)
         || matches!(dt, DataType::Dictionary(_, inner) if **inner == DataType::Utf8)
 }
 
@@ -204,7 +206,7 @@ fn check_audience_reachable(schema: &Schema) -> Result<()> {
     if let Ok(field) = schema.field_with_name("audience") {
         if !is_stringy(field.data_type()) {
             anyhow::bail!(
-                "extract_query's 'audience' column must be Utf8 or Dictionary(_, Utf8), got {:?}; \
+                "extract_query's 'audience' column must be Utf8, Utf8View, or Dictionary(_, Utf8), got {:?}; \
                  project it as e.g. arrow_cast(max(audience), 'Dictionary(Int32, Utf8)')",
                 field.data_type()
             );
@@ -214,7 +216,8 @@ fn check_audience_reachable(schema: &Schema) -> Result<()> {
     if let Ok(field) = schema.field_with_name("process_id") {
         if !is_stringy(field.data_type()) {
             anyhow::bail!(
-                "extract_query's 'process_id' column must be Utf8 or Dictionary(_, Utf8), got {:?}",
+                "extract_query's 'process_id' column must be Utf8, Utf8View, or Dictionary(_, Utf8), \
+                 got {:?}; project it as e.g. CAST(process_id AS VARCHAR)",
                 field.data_type()
             );
         }
