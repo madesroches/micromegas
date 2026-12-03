@@ -25,10 +25,6 @@ so `Utf8View` is safe to accept. This plan accepts it for both `audience` and `p
 - Arrow supports `Utf8View -> Utf8` casts, and DataFusion's pruning rewrites
   `cast(col) op lit` over min/max statistics for view types too. So no read-path change is
   needed.
-- `micromegas-views plan` (`python/micromegas/micromegas/cli/views.py`, `cmd_plan`) only diffs
-  text and runs `check_view_merge()`. That UDTF builds the `SqlBatchView` (and only when
-  `merge_sort_order` is set) but never calls `validate_view_definition`. So a definition that
-  `CREATE` would reject still shows up as `+ create`.
 - Docs: `mkdocs/docs/admin/materialized-views.md:167` says the ownership column must be "of a
   string type". That is already accurate once `Utf8View` is accepted.
 
@@ -42,6 +38,11 @@ so `Utf8View` is safe to accept. This plan accepts it for both `audience` and `p
 3. Update the `check_audience_reachable` comments, and add a short *why* comment on
    `is_stringy`: `Utf8View` is allowed because every `OwnershipRewrite` branch casts a
    non-`Utf8` ownership column to `Utf8`.
+4. Reword the comment at `ownership_rewrite.rs:237-244`. It says every audience-carrying view's
+   column is `Dictionary(Int32, Utf8)`, that the bare-column arm is "kept for a future view that
+   carries plain `Utf8`", and explains pruning only through the dictionary-unwrap rule. DDL views
+   can carry `Utf8` and now `Utf8View`, and `Utf8View` pruning works through the general
+   string-to-string cast rule in `verify_support_type_for_prune`.
 
 There is no change to the SQL surface. Already-accepted definitions are unaffected, and more
 definitions become valid. There is no change to storage or `SCHEMA_VERSION`.
@@ -51,33 +52,31 @@ definitions become valid. There is no change to storage or `SCHEMA_VERSION`.
 1. `rust/analytics/src/lakehouse/view_definition.rs`: widen `is_stringy`, reword both errors, add
    the `process_id` hint.
 2. `rust/analytics/tests/view_definition_validation_tests.rs`: add the regression tests below.
-3. `rust/analytics/tests/ownership_rewrite_public_view_set_tests.rs`: give `ProcessIdOnlyView`
-   a constructor that takes the `process_id` type (or add a `Utf8View` variant registered under
-   its own view-set name). Add a test that a `Utf8View` `process_id` view plans and optimizes
-   with the `LeftSemi Join` and `CAST(... AS Utf8)`. This shows the semi-join predicate
-   optimizes cleanly for the newly accepted type.
+3. `rust/analytics/tests/ownership_rewrite_public_view_set_tests.rs`: add a small audience-carrying
+   test view (its own `View` impl, or a parameterized one) whose `audience` field is `Utf8View`.
+   Add a test that it plans and optimizes to a Filter containing `CAST(... AS Utf8)` and no
+   `LeftSemi Join`. This exercises `audience_column_predicate`, the branch that depends on the
+   column type.
 
 ## Files to Modify
 
 - `rust/analytics/src/lakehouse/view_definition.rs`
+- `rust/analytics/src/lakehouse/ownership_rewrite.rs` (comment only)
 - `rust/analytics/tests/view_definition_validation_tests.rs`
 - `rust/analytics/tests/ownership_rewrite_public_view_set_tests.rs`
 
-## Trade-offs
-
-- **Accept `Utf8View`, or cast it to `Utf8` when the definition is built.** Casting at build
-  time would mean rewriting the user's extract plan, and the stored schema would differ from what
-  the query projects. Accepting it needs no rewrite, because the filter already casts.
-- **Only add a hint to the error.** That leaves the most natural spelling broken for no reason
-  once the predicate is known to handle it.
-- **Make `plan` run the full server-side validation.** This is the issue's third suggestion. It
-  needs a new admin UDTF that builds the validation factory exactly as the DDL executor does
-  (`view_registry.build_from_rows` with this row's own name excluded, in
-  `flight_sql_service_impl.rs`). That is a new SQL function, and a larger feature than this bug.
-  Fixing the type check removes this particular false `+ create`, so a general dry-run is left
-  for a follow-up.
-
 ## Decisions
+
+- Accept `Utf8View` as is (chosen over casting it to `Utf8` at build time): no rewrite of the
+  user's extract plan, and the stored schema matches what the query projects, because the filter
+  already casts.
+- Accept `Utf8View` (chosen over only adding a hint to the error): the most natural spelling
+  should not stay broken once the predicate is known to handle it.
+- Fix the type check only (chosen over making `micromegas-views plan` run the full server-side
+  validation): a dry-run needs a new admin UDTF building the validation factory as the DDL
+  executor does, which is a larger feature than this bug; `plan` never calls
+  `validate_view_definition`, so `CREATE`-time rejections are not caught by it, left for a
+  follow-up.
 
 ## Documentation
 
@@ -94,7 +93,8 @@ is pure planning, so a unit test reproduces the bug that was seen in the wild ex
 - A definition projecting `CAST(max(audience) AS VARCHAR) AS audience` is accepted.
 - The existing wrong-type tests (`1 as audience`, etc.) still reject. Assert the `process_id`
   error text now carries the hint, using an integer-typed `process_id` definition.
-- Ownership rewrite: the `Utf8View` `process_id` view plans with the cast semi-join (step 3).
+- Ownership rewrite: the `Utf8View` audience view plans with a cast column Filter and no
+  `LeftSemi Join` (step 3).
 
 ## Open Questions
 
