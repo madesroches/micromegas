@@ -20,7 +20,7 @@ Every claim on this page links to its source: the project's own docs or reposito
 - No LLM-specific trace UI: no chat-transcript view and no tool-call tree. Agent data is shown with SQL, notebooks and Grafana.
 - No GenAI semantic-convention mapping: `gen_ai.*` attributes land in the generic JSONB `properties` column like any other attribute and are read with the `jsonb_*` functions ([attribute encoding](../otlp/index.md#attribute-encoding)).
 - No token-cost price table: cost is whatever the agent reports, and Claude Code reports `claude_code.cost.usage`. An agent that only reports tokens gets no dollar figure.
-- OTLP histograms are not materialized, and `otel_spans` is per-process, so a multi-agent trace spanning processes needs a UNION ([OTLP limitations](../otlp/index.md#limitations)).
+- OTLP histograms land in `otel_histograms` rather than `measures`, and `otel_spans` is per-process, so a multi-agent trace spanning processes needs a UNION ([OTLP limitations](../otlp/index.md#limitations)).
 - PostgreSQL is required. The [monolith](../admin/monolith.md) runs everything in one process next to PostgreSQL, with a local directory (`file:///…`) as the object store. Phoenix can also drop the database server and run on SQLite (see below).
 
 ## At a glance

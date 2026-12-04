@@ -270,7 +270,7 @@ pub fn process_metadata_from_row(row: &sqlx::postgres::PgRow) -> Result<ProcessM
 ///
 /// One of the read sites that resolves a row's own `audience` column: `default_audience` is
 /// bound as `$2` and resolves a never-stamped (legacy, pre-v8) process's NULL column, so
-/// `view_instance('log_entries'|'measures'|'images'|'otel_spans', <process_id>)` works for such
+/// `view_instance('log_entries'|'measures'|'otel_histograms'|'images'|'otel_spans', <process_id>)` works for such
 /// a process instead of failing in `jit_update` when `process_metadata_from_row` reads a NULL
 /// audience. Callers source it from `LakehouseContext::default_audience`.
 #[span_fn]

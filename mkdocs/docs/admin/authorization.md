@@ -157,7 +157,7 @@ client payload.
   `MICROMEGAS_DEFAULT_AUDIENCE`.
 - **Client self-stamping has no effect.** To get its own label a producer needs
   a DB ingestion key bound to that audience.
-- `log_entries`, `measures`, and `log_stats` inherit the owning block's stamp.
+- `log_entries`, `measures`, `otel_histograms`, and `log_stats` inherit the owning block's stamp.
 - A stamped audience is immutable: there is no `UPDATE processes` path.
 
 **OTLP `process_id` is audience-scoped**, so two audiences posting identical
@@ -192,7 +192,7 @@ the membership test becomes `audience IS NOT NULL` instead of `audience IN (...)
 **Row-level** (`OwnershipRewrite`) injects an audience predicate into every
 `MaterializedView`-backed plan, so a caller sees only rows whose own `audience`
 column resolves to one of their audiences — `processes`, `streams`, `blocks`,
-`log_entries`, `measures`, `log_stats`.
+`log_entries`, `measures`, `otel_histograms`, `log_stats`.
 
 **Call-level** (`AudienceGuard`) covers five arg-addressed functions:
 `view_instance`, `process_spans`, `perfetto_trace_chunks`, `parse_block`,

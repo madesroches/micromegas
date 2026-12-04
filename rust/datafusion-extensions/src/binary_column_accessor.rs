@@ -1,5 +1,7 @@
 use anyhow::{Result, anyhow};
-use datafusion::arrow::array::{Array, ArrayRef, BinaryArray, DictionaryArray, RecordBatch};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, RecordBatch,
+};
 use datafusion::arrow::datatypes::{DataType, Int32Type};
 use std::sync::Arc;
 
@@ -26,6 +28,24 @@ impl BinaryArrayAccessor {
 }
 
 impl BinaryColumnAccessor for BinaryArrayAccessor {
+    fn value(&self, index: usize) -> &[u8] {
+        self.array.value(index)
+    }
+
+    fn len(&self) -> usize {
+        self.array.len()
+    }
+
+    fn is_null(&self, index: usize) -> bool {
+        self.array.is_null(index)
+    }
+}
+
+struct BinaryViewAccessor {
+    array: Arc<BinaryViewArray>,
+}
+
+impl BinaryColumnAccessor for BinaryViewAccessor {
     fn value(&self, index: usize) -> &[u8] {
         self.array.value(index)
     }
@@ -84,6 +104,16 @@ pub fn create_binary_accessor(array: &ArrayRef) -> Result<Box<dyn BinaryColumnAc
                 .ok_or_else(|| anyhow!("Failed to downcast to BinaryArray"))?
                 .clone();
             Ok(Box::new(BinaryArrayAccessor::new(Arc::new(binary_array))))
+        }
+        DataType::BinaryView => {
+            let array = array
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or_else(|| anyhow!("Failed to downcast to BinaryViewArray"))?
+                .clone();
+            Ok(Box::new(BinaryViewAccessor {
+                array: Arc::new(array),
+            }))
         }
         DataType::Dictionary(key_type, value_type) => {
             if !matches!(value_type.as_ref(), DataType::Binary) {

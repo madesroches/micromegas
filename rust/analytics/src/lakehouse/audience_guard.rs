@@ -3,7 +3,7 @@
 //! [`crate::lakehouse::ownership_rewrite::OwnershipRewrite`] (the row-level filter) structurally cannot reach (they bake
 //! their target id into a provider at plan time, return schemas with no `process_id` column to
 //! filter on, and some build their own inner session under `ReadScope::All`), plus
-//! `view_instance(...)`. For the six view sets carrying a physical `audience` column, the row-level filter
+//! `view_instance(...)`. For the seven view sets carrying a physical `audience` column, the row-level filter
 //! *can* and does reach a `view_instance` scan too -- it row-filters it the same as the
 //! named-table form -- so this guard's job there is only to stop a caller from triggering JIT
 //! materialization (real compute and object-storage writes) for an instance outside their

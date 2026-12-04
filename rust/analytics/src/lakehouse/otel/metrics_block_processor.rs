@@ -3,8 +3,8 @@
 //! Handles Sum and Gauge data points directly, and Summary data points by fanning each
 //! one out into count/sum/min/max rows under suffixed metric names (`<metric>_count`,
 //! `_sum`, `_min`, `_max`); any other `quantile_values` entry (configured percentiles)
-//! is logged and dropped. Histogram and ExponentialHistogram are still logged and
-//! skipped — a histogram-aware schema is future work. Aggregation temporality and
+//! is logged and dropped. Histogram and ExponentialHistogram are skipped here: they are
+//! materialized in `otel_histograms` by `OtelHistogramsBlockProcessor`. Aggregation temporality and
 //! `is_monotonic` ride along on per-row properties for Sum/Gauge.
 
 use super::attrs::attrs_to_jsonb;
@@ -35,9 +35,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Returns `time_unix_nano` as `i64` unless it's zero, in which case the data point is
-/// logged and skipped. Shared by `append` (Sum/Gauge) and `append_summary`, which only
-/// differ in the `kind` word used in the log message.
-fn nonzero_time_nanos(kind: &str, metric_name: &str, time_unix_nano: u64) -> Option<i64> {
+/// logged and skipped. `kind` is the word used in the log message.
+pub(super) fn nonzero_time_nanos(
+    kind: &str,
+    metric_name: &str,
+    time_unix_nano: u64,
+) -> Option<i64> {
     let time_nanos = time_unix_nano as i64;
     if time_nanos == 0 {
         debug!("OTel {kind} data point for {metric_name} dropped (time_unix_nano=0)");
@@ -120,7 +123,7 @@ impl BlockProcessor for OtelMetricsBlockProcessor {
                     }
                     Some(Data::Histogram(h)) => {
                         debug!(
-                            "OTel histogram dropped (deferred to v2): name={} unit={} points={}",
+                            "OTel histogram skipped in measures (materialized in otel_histograms): name={} unit={} points={}",
                             metric.name,
                             metric.unit,
                             h.data_points.len()
@@ -128,7 +131,7 @@ impl BlockProcessor for OtelMetricsBlockProcessor {
                     }
                     Some(Data::ExponentialHistogram(h)) => {
                         debug!(
-                            "OTel exponential_histogram dropped (deferred to v2): name={} unit={} points={}",
+                            "OTel exponential_histogram skipped in measures (materialized in otel_histograms): name={} unit={} points={}",
                             metric.name,
                             metric.unit,
                             h.data_points.len()

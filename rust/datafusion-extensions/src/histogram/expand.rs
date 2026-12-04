@@ -1,4 +1,5 @@
 use super::histogram_udaf::HistogramArray;
+use super::otel_codec::{OtelHistogram, bucket_center, decode_column, is_otel_blob_type};
 use async_trait::async_trait;
 use datafusion::arrow::array::{ArrayRef, Float64Array, StructArray, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -16,7 +17,9 @@ use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use std::sync::Arc;
 
-/// A DataFusion `TableFunctionImpl` that expands a histogram struct into rows of (bin_center, count).
+/// A DataFusion `TableFunctionImpl` that expands a histogram into rows of (bin_center, count).
+///
+/// The histogram is either the native struct or an `otel_histograms.histogram` blob.
 ///
 /// Usage:
 /// ```sql
@@ -122,6 +125,31 @@ fn expand_histogram_to_batch(
         .map_err(|e| DataFusionError::External(e.into()))
 }
 
+fn otel_histogram_to_batch(histogram: &OtelHistogram) -> Result<RecordBatch, DataFusionError> {
+    let buckets = histogram.bucket_list();
+    let bin_centers: Vec<f64> = buckets.iter().map(bucket_center).collect();
+    let counts: Vec<u64> = buckets.iter().map(|b| b.count).collect();
+    RecordBatch::try_new(
+        output_schema(),
+        vec![
+            Arc::new(Float64Array::from(bin_centers)) as ArrayRef,
+            Arc::new(UInt64Array::from(counts)),
+        ],
+    )
+    .map_err(|e| DataFusionError::External(e.into()))
+}
+
+/// Expands the first row of a Binary/BinaryView column; a NULL or missing row gives no rows.
+fn blob_array_to_batch(array: &ArrayRef) -> Result<RecordBatch, DataFusionError> {
+    if array.is_empty() {
+        return Ok(RecordBatch::new_empty(output_schema()));
+    }
+    match decode_column("expand_histogram", &array.slice(0, 1))?.pop() {
+        Some(Some(histogram)) => otel_histogram_to_batch(&histogram),
+        _ => Ok(RecordBatch::new_empty(output_schema())),
+    }
+}
+
 fn extract_histogram_from_struct(
     struct_array: &Arc<StructArray>,
 ) -> Result<RecordBatch, DataFusionError> {
@@ -135,9 +163,12 @@ fn extract_histogram_from_struct(
 fn scalar_to_batch(scalar: &ScalarValue) -> Result<RecordBatch, DataFusionError> {
     match scalar {
         ScalarValue::Struct(struct_array) => extract_histogram_from_struct(struct_array),
+        ScalarValue::Binary(_) | ScalarValue::BinaryView(_) => {
+            blob_array_to_batch(&scalar.to_array()?)
+        }
         ScalarValue::Dictionary(_, inner) => scalar_to_batch(inner.as_ref()),
         _ => Err(DataFusionError::Plan(format!(
-            "expand_histogram argument must be a struct (histogram), got: {:?}",
+            "expand_histogram argument must be a struct (histogram) or an OTel histogram binary, got: {:?}",
             scalar.data_type()
         ))),
     }
@@ -152,9 +183,12 @@ pub struct ExpandHistogramTableProvider {
 impl ExpandHistogramTableProvider {
     /// Creates a new provider from a histogram scalar value.
     pub fn from_scalar(scalar: ScalarValue) -> Result<Self, DataFusionError> {
-        if !matches!(scalar, ScalarValue::Struct(_)) {
+        if !matches!(
+            scalar,
+            ScalarValue::Struct(_) | ScalarValue::Binary(_) | ScalarValue::BinaryView(_)
+        ) {
             return Err(DataFusionError::Plan(format!(
-                "expand_histogram argument must be a struct (histogram), got: {:?}",
+                "expand_histogram argument must be a struct (histogram) or an OTel histogram binary, got: {:?}",
                 scalar.data_type()
             )));
         }
@@ -203,22 +237,25 @@ impl TableProvider for ExpandHistogramTableProvider {
                     )));
                 }
 
-                // Extract the struct from the first row
                 let column = batch.column(0);
-                let struct_array = column.as_any().downcast_ref::<StructArray>().ok_or_else(
+                if is_otel_blob_type(column.data_type()) {
+                    blob_array_to_batch(column)?
+                } else {
+                    let struct_array = column.as_any().downcast_ref::<StructArray>().ok_or_else(
                     || {
                         DataFusionError::Execution(format!(
-                            "expand_histogram subquery must return a struct (histogram), got {:?}",
+                            "expand_histogram subquery must return a struct (histogram) or an OTel histogram binary, got {:?}",
                             column.data_type()
                         ))
                     },
                 )?;
 
-                let histo_array = HistogramArray::new(Arc::new(struct_array.clone()));
-                if histo_array.is_empty() {
-                    RecordBatch::new_empty(output_schema())
-                } else {
-                    expand_histogram_to_batch(&histo_array, 0)?
+                    let histo_array = HistogramArray::new(Arc::new(struct_array.clone()));
+                    if histo_array.is_empty() {
+                        RecordBatch::new_empty(output_schema())
+                    } else {
+                        expand_histogram_to_batch(&histo_array, 0)?
+                    }
                 }
             }
         };

@@ -45,6 +45,7 @@ A deployment that ships its own copy of the plugin under the same `micromegas` n
 | `streams` | Data stream information within processes |
 | `log_entries` | Application log messages with levels and context |
 | `measures` | Numeric metrics and performance measurements |
+| `otel_histograms` | OpenTelemetry histogram data points from OTLP-ingested metrics |
 | `thread_spans` | Synchronous execution spans and timing |
 | `async_events` | Asynchronous event lifecycle tracking |
 | `net_spans` | Network bandwidth spans (Connection / Object / Property / RPC) |

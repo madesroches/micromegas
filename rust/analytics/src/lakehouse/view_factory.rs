@@ -231,7 +231,8 @@ use super::streams_view::make_streams_view;
 use super::{
     async_events_view::AsyncEventsViewMaker, images_view::ImagesViewMaker, log_view::LogViewMaker,
     metrics_view::MetricsViewMaker, net_spans_view::NetSpansViewMaker,
-    otel::spans_view::OtelSpansViewMaker, thread_spans_view::ThreadSpansViewMaker, view::View,
+    otel::histograms_view::OtelHistogramsViewMaker, otel::spans_view::OtelSpansViewMaker,
+    thread_spans_view::ThreadSpansViewMaker, view::View,
 };
 use anyhow::Result;
 use datafusion::arrow::datatypes::Schema;
@@ -345,11 +346,13 @@ pub async fn default_view_factory(
     let images_view_maker = Arc::new(ImagesViewMaker {});
     let log_view_maker = Arc::new(LogViewMaker {});
     let metrics_view_maker = Arc::new(MetricsViewMaker {});
+    let otel_histograms_view_maker = Arc::new(OtelHistogramsViewMaker {});
 
     // Create base views first
     let global_views = vec![
         log_view_maker.make_view("global")?,
         metrics_view_maker.make_view("global")?,
+        otel_histograms_view_maker.make_view("global")?,
         processes_view,
         streams_view,
         blocks_view,
@@ -358,6 +361,7 @@ pub async fn default_view_factory(
     factory.add_view_set(String::from("images"), images_view_maker);
     factory.add_view_set(String::from("log_entries"), log_view_maker.clone());
     factory.add_view_set(String::from("measures"), metrics_view_maker);
+    factory.add_view_set(String::from("otel_histograms"), otel_histograms_view_maker);
 
     // `log_stats` no longer joins it here -- it is seeded into `lakehouse_view_set_definitions`
     // and folded in by `ViewRegistry` instead (see the module doc comment).
@@ -393,6 +397,10 @@ pub async fn default_view_factory(
             include_str!("view_descriptions/log_entries.md"),
         ),
         ("measures", include_str!("view_descriptions/measures.md")),
+        (
+            "otel_histograms",
+            include_str!("view_descriptions/otel_histograms.md"),
+        ),
         ("images", include_str!("view_descriptions/images.md")),
         (
             "thread_spans",

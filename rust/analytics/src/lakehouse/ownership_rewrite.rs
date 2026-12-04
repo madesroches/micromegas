@@ -14,8 +14,9 @@
 //!
 //! ## The physical `audience` column
 //!
-//! `blocks`, `processes`, `streams`, `log_entries`, `measures`, and `log_stats` each carry a
-//! physical `audience` column -- declared non-nullable on `blocks`/`log_entries`/`measures`, and
+//! `blocks`, `processes`, `streams`, `log_entries`, `measures`, `otel_histograms`, and `log_stats`
+//! each carry a physical `audience` column -- declared non-nullable on
+//! `blocks`/`log_entries`/`measures`/`otel_histograms`, and
 //! non-null by construction (though declared nullable in their inferred `SqlBatchView` schema) on
 //! `processes`/`streams`/`log_stats` -- extracted once from Postgres's own `audience` column at
 //! the `blocks` view's materialization (its own row's stamp) and propagated structurally into
@@ -53,7 +54,7 @@
 //!
 //! | View set | Branch |
 //! |---|---|
-//! | `processes`, `streams`, `blocks`, `log_entries`, `measures`, `log_stats`, and any DDL-defined view carrying an `audience` column | `column filter`: direct `audience IN (...)` filter on the view's own column (`audience IS NOT NULL` under `EveryAudience`) -- no join |
+//! | `processes`, `streams`, `blocks`, `log_entries`, `measures`, `otel_histograms`, `log_stats`, and any DDL-defined view carrying an `audience` column | `column filter`: direct `audience IN (...)` filter on the view's own column (`audience IS NOT NULL` under `EveryAudience`) -- no join |
 //! | `net_spans`, `otel_spans`, `images`, `async_events`, `thread_spans`, scanned as a guarded, non-`'global'` `view_instance(...)` | `skip`: no predicate at all -- `MaterializedView::instance_is_audience_guarded()` reports `AudienceGuard::authorize_view_instance` already denies an unauthorized caller before any row is read, so the subquery predicates below would be redundant |
 //! | `net_spans`, `otel_spans`, `images`, not a guarded instance | `semi-join`: `process_id IN (subquery)` against `per_process_audience` (outer `process_id` cast to `Utf8`: it is `Dictionary(Int32, Utf8)` in these, and nothing coerces an uncorrelated `IN` subquery's join keys once `DecorrelatePredicateSubquery` turns it into a `LeftSemi` join -- the analyzer's own `TypeCoercion` has already run by the time this rule executes) |
 //! | `async_events`, not a guarded instance | no `process_id` column either -- `async_events EXISTS`: literal-valued `EXISTS`, keyed on `get_view_instance_id()` (the process_id string, canonicalized -- see `canonical_view_instance_id`) |
@@ -228,7 +229,7 @@ impl OwnershipRewrite {
     /// The column-filter branch: `audience IN (caller audiences)`, `audience IS NOT NULL` under
     /// `EveryAudience`; `false` for an empty set (fail-closed, as [`Self::resolved_predicate`]
     /// already does). The column is declared `NOT NULL` on
-    /// `blocks`/`log_entries`/`measures` and non-null by construction (though declared nullable)
+    /// `blocks`/`log_entries`/`measures`/`otel_histograms` and non-null by construction (though declared nullable)
     /// on `processes`/`streams`/`log_stats`, so there is no unstamped case either way -- a
     /// DDL-defined view's `audience` column is a documented author obligation to keep non-`NULL`
     /// the same way (see `view_definition.rs`).
@@ -367,7 +368,7 @@ impl OwnershipRewrite {
         // the same skip.
         let skip = mat_view.instance_is_audience_guarded();
         // The column-filter branch: views carrying a physical `audience` column -- processes,
-        // streams, blocks, log_entries, measures, log_stats (global and per-process instances
+        // streams, blocks, log_entries, measures, otel_histograms, log_stats (global and per-process instances
         // alike), and any DDL-defined view carrying the column. Filtered directly, no semi-join,
         // no property_get. Checked ahead of the semi-join branch so a view set that has *both* an
         // `audience` and a `process_id` column (every one of these does) takes this cheaper
