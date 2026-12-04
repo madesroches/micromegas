@@ -368,6 +368,9 @@ Modified:
 - `variance_from_histogram` returns NULL for OTel blobs rather than a bucket-midpoint estimate.
 - The inspection UDF is OTel-only (`otel_histogram_to_jsonb`). The optional lossy converter to
   the native struct is not built.
+- AFK: `otel_histograms` stays out of the SKILL.md sizing-views list and tag-to-view map; both
+  cover only on-demand `view_instance()` views, and like `measures` it has a daemon-updated
+  global instance.
 
 ## Documentation
 
@@ -402,8 +405,7 @@ Modified:
   accept the `otel_histograms.histogram` blob, not only the native struct. This range includes
   `sum_histograms` (:668-679): Binary in gives Binary out.
 - `rust/public/src/servers/mcp/skills/micromegas-query/SKILL.md`: update the histogram functions
-  list, add `otel_histograms` to the sizing-views list (:403) and the tag-to-view map (:409), then
-  sync `claude-plugin/skills/micromegas-query/SKILL.md` with
+  list, then sync `claude-plugin/skills/micromegas-query/SKILL.md` with
   `build/sync_claude_plugin_skills.py`.
 - `mkdocs/docs/query-guide/functions-reference.md`: note under each histogram function that it
   accepts the `otel_histograms.histogram` column too, with its OTel-specific behavior
