@@ -189,7 +189,8 @@ impl FlightSqlServerBuilder {
     /// filter (`OwnershipRewrite`). Mirrors `with_read_policy`: wins regardless of how auth is
     /// configured, pinning the settings source so neither the `public_view_sets` setting nor its
     /// `MICROMEGAS_PUBLIC_VIEW_SETS` env fallback is consulted. A pinned source also turns off the
-    /// DB-backed `datafusion_config_query` overrides: sessions run on DataFusion's defaults.
+    /// DB-backed `datafusion_config_query` overrides: sessions run on DataFusion's defaults. It
+    /// also ignores a stored `deployment_notes` (`deployment_notes()` returns no row).
     pub fn with_isolation_config(mut self, config: Arc<IsolationConfig>) -> Self {
         self.isolation_config = Some(config);
         self

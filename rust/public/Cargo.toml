@@ -220,6 +220,11 @@ path = "tests/settings_tests.rs"
 required-features = ["server"]
 
 [[test]]
+name = "deployment_notes_tests"
+path = "tests/deployment_notes_tests.rs"
+required-features = ["server"]
+
+[[test]]
 name = "mcp_config_tests"
 path = "tests/mcp_config_tests.rs"
 required-features = ["server"]

@@ -90,6 +90,12 @@ notebook.
 
 See [Admin Functions Reference](../admin/functions-reference.md#list_audience_grants) for details.
 
+#### `deployment_notes()`
+
+Returns the markdown notes the operator wrote about this deployment (environment conventions, preferred views, stricter time windows) as one `body` row, or no row when none are set. Available to every caller.
+
+See [Admin Functions Reference](../admin/functions-reference.md#deployment_notes) for details.
+
 #### `retire_partition_by_metadata(view_set_name, view_instance_id, begin_insert_time, end_insert_time, file_schema_hash)` 🔧🔒
 
 **Administrative Function** - Retires a single partition by its metadata identifiers. Admin-only (see [Authorization](../admin/authorization.md#admin-gated-lakehouse-functions)).

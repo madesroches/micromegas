@@ -19,8 +19,9 @@ use arrow_flight::flight_service_server::FlightServiceServer;
 use arrow_flight::sql::CommandStatementIngest;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use async_trait::async_trait;
+use datafusion::arrow::array::AsArray;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use futures::TryStreamExt;
 use micromegas::servers::connect_info_layer::ConnectedIncoming;
 use micromegas::servers::flight_sql_service_impl::FlightSqlServiceImpl;
@@ -1016,4 +1017,64 @@ async fn drained_query_audit_records_output_bytes_and_messages() {
     .expect("the drained query should be audited");
     assert!(ok["output_bytes"].as_u64().expect("output_bytes") > 0);
     assert!(ok["output_messages"].as_u64().expect("output_messages") >= 2);
+}
+
+/// The exact first query the micromegas-query skill issues, against a server with stored notes.
+#[tokio::test]
+#[serial]
+async fn deployment_notes_are_served_on_execute_and_prepare() {
+    let settings = SettingsSource::with_overrides(
+        EnvFallbacks {
+            isolation: Arc::new(IsolationConfig::default()),
+            self_service: SelfServiceSettings::default(),
+            retention_days: 90,
+        },
+        DbOverrides {
+            deployment_notes: Some(Arc::from("prefer the errors view")),
+            ..DbOverrides::default()
+        },
+    );
+    let addr = start_server(
+        Some(api_key_provider("test", "secret")),
+        Arc::new(EveryReadPolicy),
+        settings,
+        None,
+    )
+    .await;
+    let mut client = connect(addr).await;
+    client.set_token("secret".to_string());
+
+    client
+        .prepare("SELECT * FROM deployment_notes()".to_string(), None)
+        .await
+        .expect("prepare deployment_notes()");
+
+    let sql = "SELECT 'notes' AS kind, body AS text FROM deployment_notes() \
+               UNION ALL SELECT 'view_set', view_set_name FROM list_view_sets() \
+               ORDER BY kind LIMIT 101";
+    let info = client
+        .execute(sql.to_string(), None)
+        .await
+        .expect("execute");
+    let ticket = info.endpoint[0].ticket.clone().expect("ticket");
+    let stream = client.do_get(ticket).await.expect("do_get");
+    let batches: Vec<RecordBatch> = stream.try_collect().await.expect("collect");
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for batch in &batches {
+        let kinds =
+            datafusion::arrow::compute::cast(batch.column(0), &DataType::Utf8).expect("cast kind");
+        let texts =
+            datafusion::arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("cast text");
+        let kinds = kinds.as_string::<i32>();
+        let texts = texts.as_string::<i32>();
+        for i in 0..batch.num_rows() {
+            rows.push((kinds.value(i).to_string(), texts.value(i).to_string()));
+        }
+    }
+    assert_eq!(
+        rows[0],
+        ("notes".to_string(), "prefer the errors view".to_string())
+    );
+    assert!(rows.len() > 1);
+    assert!(rows[1..].iter().all(|(kind, _)| kind == "view_set"));
 }

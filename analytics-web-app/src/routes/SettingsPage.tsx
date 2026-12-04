@@ -27,6 +27,7 @@ const GROUPS: { prefix: string; title: string }[] = [
   { prefix: 'public_', title: 'Data isolation' },
   { prefix: 'self_service_', title: 'Self-service ingestion keys' },
   { prefix: 'retention_', title: 'Data retention' },
+  { prefix: 'deployment_', title: 'Query guidance' },
 ]
 
 function groupTitle(key: string): string {
@@ -78,6 +79,13 @@ function ValueView({ value, kind }: { value: SettingValue; kind: SettingEntry['k
           </code>
         ))}
       </span>
+    )
+  }
+  if (kind === 'markdown') {
+    const text = value as string
+    if (text.trim() === '') return <span className="text-theme-text-muted">empty</span>
+    return (
+      <pre className="font-mono text-xs whitespace-pre-wrap max-h-24 overflow-hidden">{text}</pre>
     )
   }
   if (kind === 'days') return <code className="font-mono text-xs">{String(value)} d</code>
@@ -150,6 +158,7 @@ function EditDialog({ entry, onClose, onSaved }: EditDialogProps) {
   const [nameInput, setNameInput] = useState('')
   const [horizonRows, setHorizonRows] = useState<HorizonRow[]>([])
   const [configRows, setConfigRows] = useState<ConfigRow[]>([])
+  const [markdownText, setMarkdownText] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -176,6 +185,7 @@ function EditDialog({ entry, onClose, onSaved }: EditDialogProps) {
             )
           : []
       )
+      setMarkdownText(entry.kind === 'markdown' ? (current as string) : '')
       setNames(entry.kind === 'name_list' ? [...(current as string[])] : [])
       setNameInput('')
       setError(null)
@@ -197,6 +207,7 @@ function EditDialog({ entry, onClose, onSaved }: EditDialogProps) {
     if (entry.kind === 'count' || entry.kind === 'days') return Number(countText)
     if (entry.kind === 'tag_horizons') return horizonRowsToValue(horizonRows)
     if (entry.kind === 'datafusion_config') return configRowsToValue(configRows)
+    if (entry.kind === 'markdown') return markdownText
     // A name typed but not yet confirmed with Enter is still part of what the admin sees.
     const trimmed = nameInput.trim()
     return trimmed && !names.includes(trimmed) ? [...names, trimmed] : names
@@ -237,7 +248,7 @@ function EditDialog({ entry, onClose, onSaved }: EditDialogProps) {
   return (
     <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center">
       <div className="absolute inset-0 bg-black/50" onClick={isSubmitting ? undefined : onClose} />
-      <div className="relative w-full max-w-md bg-app-panel border border-theme-border rounded-lg shadow-xl">
+      <div className={`relative w-full ${entry.kind === 'markdown' ? 'max-w-3xl' : 'max-w-md'} bg-app-panel border border-theme-border rounded-lg shadow-xl`}>
         <div className="px-4 py-3 border-b border-theme-border flex items-center justify-between">
           <h2 className="text-lg font-medium text-theme-text-primary font-mono">
             Edit {entry.key}
@@ -413,6 +424,24 @@ function EditDialog({ entry, onClose, onSaved }: EditDialogProps) {
                 Keys and values are checked by the server on save. Candidate keys are listed in the
                 admin documentation under &quot;DataFusion session config&quot;.
               </p>
+            </div>
+          )}
+          {entry.kind === 'markdown' && (
+            <div>
+              <label
+                htmlFor="setting-markdown"
+                className="block text-sm font-medium text-theme-text-secondary mb-1"
+              >
+                Notes (markdown)
+              </label>
+              <textarea
+                id="setting-markdown"
+                rows={16}
+                className="w-full bg-app-bg border border-theme-border rounded-md px-3 py-2 text-sm font-mono text-theme-text-primary outline-hidden focus:border-accent-link"
+                value={markdownText}
+                onChange={(e) => setMarkdownText(e.target.value)}
+                autoFocus
+              />
             </div>
           )}
           {entry.kind === 'name_list' && (
