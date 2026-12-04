@@ -120,8 +120,10 @@ function of the set of global partitions intersecting R. Any change to that set 
 a new minute partition at the open edge, a rewrite after late commits, a `regenerate_partitions`
 or a retirement. The bucket is then judged stale and re-extracted. A daemon merge wholly inside a unit
 keeps the sum, because merges sum their inputs. A coarser (hourly/daily) merge is counted whole
-by the probe in each straddled instance bucket, so those buckets are re-extracted once (bounded
-by `insert_time` row-group pruning) and then converge. No grace or frontier logic is needed:
+by the probe in each straddled instance bucket, so each of those buckets re-reads the merged file
+once and then converges. This only happens when the query's rung is finer than the merged
+partition (e.g. 1-minute buckets of a `--begin 1h` query after an hourly merge); coarser units
+contain the old finer rows, whose counts still sum to the merged count. No grace or frontier logic is needed:
 a bucket the daemon hasn't fully materialized yet is re-extracted when its next global partition
 appears. A global partition that straddles several instance buckets is counted whole in each of
 them. That is consistent, because both the probe and the recorded value use the same rule. When
@@ -272,8 +274,11 @@ consumer jit_update(query_range)
   scans, which are the measured cost, so the passes stay.
 - **Instance range `[query.begin, now]`.** For a process that ended long ago, this keeps empty
   buckets materialized up to now. They are empty records with no file, promoted into coarse
-  rows, and the probe is metadata, so the cost stays small. Bounding the range by the process's
-  last block would need the scan this plan removes.
+  rows, and the probe is metadata. The cost is on the first query of a cold historical
+  window: it extracts every global `blocks` partition from `query.begin` to now, since
+  `process_id` cannot prune row groups. Later refreshes only re-extract what changed. A
+  metadata bound (the max `end_insert_time` of the global partitions overlapping the query)
+  was considered and deferred until this cost shows up in practice.
 
 ## Decisions
 
@@ -283,6 +288,11 @@ consumer jit_update(query_range)
 - A block whose `insert_time` is earlier than `query.begin` because of a client clock ahead of
   the server is not seen. This is an accepted risk: today the same block is only seen when it
   shares a global partition with in-range blocks.
+- The instance range's upper bound is `now`, accepting the cold-extract cost of historical
+  queries until it proves to be a problem (user).
+- After a daemon merge coarser than the query's rung, each straddled instance bucket re-reads
+  the merged file once (up to ~60 reads of an hour file, mostly served by the in-process cache).
+  Accepted rather than coalescing stale units (user).
 
 ## Documentation
 
@@ -326,17 +336,3 @@ Not automated, because it checks end-to-end query timing and logs against runnin
    partition except at the open edge (or a daemon merge landed between the runs).
 3. Run `micromegas-query "SELECT \"streams.tags\", count(*) FROM view_instance('blocks', '<pid>') GROUP BY 1" --begin 1h`.
    Expected: per-tag block counts for that process only.
-
-## Open Questions
-
-- Instance range `[query.begin, now]` makes a cold historical query extract every global blocks
-  partition from `query.begin` to now (process_id cannot prune row groups), where today pass 1
-  reads only partitions overlapping the query. Apply the proposed fix: bound the instance's upper
-  insert edge by metadata (max `end_insert_time` of global blocks partitions overlapping the
-  query, or `processes.last_update_time` + margin) instead of `now`? Otherwise, correct the
-  Trade-offs bullet to state the cold-extract cost.
-- After a coarser daemon merge, each finer instance bucket the merged global partition straddles
-  is a separate stale unit re-reading most of the merged file (128K-row groups, no page indexes,
-  so `insert_time` pruning barely helps). Apply the proposed fix: coalesce consecutive stale units
-  sharing a straddling source partition into one write? Otherwise, correct the "bounded by
-  `insert_time` row-group pruning" claim and accept the repeated-read cost.
