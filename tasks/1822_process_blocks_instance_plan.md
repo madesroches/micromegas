@@ -92,11 +92,16 @@ The view set is `blocks` and the instance id is the process id (`Uuid`).
 - **`jit_update(lakehouse, query_range)`:**
   - With `None`, use `[process.start_time, now]`, like `MetricsView::jit_update`. Find the
     process with `find_process`.
+  - With `Some(range)`, extend it to `TimeRange::new(range.begin, now)`. Blocks whose events
+    fall inside the range can be inserted after `range.end`, and global `blocks` returns them
+    (`begin_time <= end AND insert_time >= begin`), so a direct
+    `view_instance('blocks', pid)` query must too.
   - Then call `update_on_demand_view`:
     - `on_demand_sources`: none.
     - `extract_sources`: `[global blocks ViewMetadata]`.
     - snapshot scope: global `blocks` only (§2).
-    - `max_jit_src_bytes`: the same default SQL views use.
+    - `max_jit_src_bytes`: `DEFAULT_MAX_JIT_SRC_DATA` (`view_definition.rs:55`), as
+      `processes_view.rs` and `streams_view.rs` use it.
 - **`make_batch_partition_spec(lakehouse, existing_partitions, range)`**, which is the probe:
   - `record_count = global_blocks_count(&existing_partitions.partitions, range)`, a pure
     function. It sums `hash_to_object_count(source_data_hash)` over the global `blocks`
@@ -115,8 +120,10 @@ The view set is `blocks` and the instance id is the process id (`Uuid`).
 **Why the global count is a sound freshness token.** The instance row for range R is a pure
 function of the set of global partitions intersecting R. Any change to that set changes the sum:
 a new minute partition at the open edge, a rewrite after late commits, a `regenerate_partitions`
-or a retirement. The bucket is then judged stale and re-extracted. A daemon merge keeps the sum,
-because merges sum their inputs, so merges cause no rescan. No grace or frontier logic is needed:
+or a retirement. The bucket is then judged stale and re-extracted. A daemon merge wholly inside a unit
+keeps the sum, because merges sum their inputs. A coarser (hourly/daily) merge is counted whole
+by the probe in each straddled instance bucket, so those buckets are re-extracted once (bounded
+by `insert_time` row-group pruning) and then converge. No grace or frontier logic is needed:
 a bucket the daemon hasn't fully materialized yet is re-extracted when its next global partition
 appears. A global partition that straddles several instance buckets is counted whole in each of
 them. That is consistent, because both the probe and the recorded value use the same rule. When
@@ -145,13 +152,18 @@ inside `resolve_conflict`.
   `blocks: &ProcessBlocksView`. Only the file schema and the partition source change; every
   existing SQL pass stays as written.
 - **New helper** `instance_partitions(lakehouse, &ProcessBlocksView, query_range) -> Result<(TimeRange, PartitionCache)>`:
-  1. Calls `blocks.jit_update(lakehouse, Some(TimeRange::new(query_range.begin, now)))`.
-  2. Returns the instance's partitions over that insert range
+  1. Computes `begin = query_range.begin.duration_trunc(rung)?`, where `rung` is the consumer's
+     coarsest rung/slice (`config.rungs(query_range).0`).
+  2. Calls `blocks.jit_update(lakehouse, Some(TimeRange::new(begin, query_range.end)))`;
+     `jit_update` extends the end to `now` (§1).
+  3. Returns the instance's partitions over `[begin, now]`
      (`PartitionCache::fetch_overlapping_insert_range_for_view` filtered to the instance's
      schema hash).
 
-  The upper bound is `now`, not `query_range.end`, because blocks whose events fall inside the
-  query can be inserted after its end. The lower bound is `query_range.begin`, because a block
+  The lower bound is aligned down to the consumer's rung because the generators align
+  `min_insert` outward (to the hour for `BucketSizing::Fixed(1h)` consumers such as `net_spans`
+  and `thread_spans`), and passes 2-4 filter only by identity and `insert_time`, so blocks in
+  `[hour_start, query_range.begin)` must be in the instance. Beyond that alignment, a block
   whose events overlap the query has `insert_time >= end_time >= query_range.begin`.
 - **`generate_process_jit_partitions`:**
   - Pass 1 runs the same MIN/MAX SQL (event-overlap predicate unchanged) over the instance
@@ -206,7 +218,12 @@ consumer jit_update(query_range)
 6. `view_factory.rs`: register `BlocksViewMaker`. Update the module docs' `## blocks` section.
 7. Fix the tests that call the generators with a global `BlocksView`:
    `jit_process_batch_db_test.rs` and `thread_spans_ordering_db_test.rs:2301`.
-8. Docs (see Documentation), then `cargo fmt` and `cargo clippy --workspace -- -D warnings`.
+8. `CHANGELOG.md`: add an Unreleased entry for the additive SQL change
+   (`view_instance('blocks', process_id)`), with a **Minor breaking change** clause naming the
+   re-signed functions: `generate_process_jit_partitions`, `generate_stream_jit_partitions`,
+   `fetch_process_blocks`, `update_insert_time_jit_view`, and `update_on_demand_view` (now takes
+   `SnapshotScope`).
+9. Docs (see Documentation), then `cargo fmt` and `cargo clippy --workspace -- -D warnings`.
 
 ## Files to Modify
 
@@ -223,8 +240,8 @@ consumer jit_update(query_range)
 - `rust/analytics/tests/process_blocks_view_tests.rs` (new)
 - `rust/analytics/tests/jit_process_batch_db_test.rs`
 - `rust/analytics/tests/thread_spans_ordering_db_test.rs`
-- `rust/analytics/tests/process_blocks_refresh_db_test.rs` (new)
-- `mkdocs/docs/admin/materialized-views.md`, plus the query-guide page describing `view_instance`
+- `mkdocs/docs/query-guide/schema-reference.md`
+- `CHANGELOG.md`
 
 ## Trade-offs
 
@@ -232,7 +249,7 @@ consumer jit_update(query_range)
   the global partitions, which costs as much as the extract itself. Comparing `updated`
   timestamps would avoid the scan but would also rescan after every daemon merge, and it depends
   on clock agreement between hosts. The summed global `source_data_hash` costs metadata only and
-  survives merges.
+  survives merges inside a unit (coarser merges cost a one-time re-extract).
 - **Reusing `update_on_demand_view` vs. a bespoke driver.** Reusing it brings bucket planning,
   unit growth, the byte cap, overlap-race handling and promotion of small open-edge partitions,
   which the issue asks for, with only the snapshot scope added. A bespoke driver would duplicate
@@ -264,9 +281,8 @@ consumer jit_update(query_range)
 
 - `view_descriptions/blocks.md`: replace "Global view only" with a short note on
   `view_instance('blocks', process_id)` for per-process block and stream statistics.
-- `mkdocs/docs/admin/materialized-views.md`: list the `blocks` per-process instance among the
-  JIT views and explain that it backs the other per-process views.
-- The query-guide page that lists the `view_instance` view sets: add `blocks`.
+- `mkdocs/docs/query-guide/schema-reference.md`: the `### blocks` section, the `### View Instances`
+  section and the overview table row: add the `blocks` per-process instance.
 - `view_factory.rs` module docs: `## blocks` section.
 
 ## Testing Strategy
@@ -283,24 +299,6 @@ No-DB unit tests in `rust/analytics/tests/process_blocks_view_tests.rs`:
 - `BlocksViewMaker`: `global` returns the global view, a UUID returns an instance whose view set
   is `blocks` and whose instance id is that UUID, and a non-UUID is an error.
 - `ProcessBlocksView::get_update_group()` is `None`, and its schema equals `blocks_view_schema()`.
-- `SnapshotScope::Views` filtering, if factored as a pure function over fetched rows.
-- `judge_unit` with a probe equal to the summed global counts reports covered, and reports stale
-  after a source count changes. This pins that the instance's verdicts follow the global count
-  rather than the per-process row count.
-
-Live-DB regression test `rust/analytics/tests/process_blocks_refresh_db_test.rs` (`#[ignore]`).
-It pins the bug from the wild that this issue reports: every refresh rescanned the global view.
-
-1. Seed a process with blocks across several minutes and materialize the global `blocks`.
-2. Run `ProcessBlocksView::jit_update` twice.
-3. Assert the second run rewrites no instance partition, by comparing the
-   `(begin, end, updated)` rows.
-4. Add a block and re-materialize that global minute.
-5. Assert only the instance bucket containing that minute is rewritten, and that its rows include
-   the new block.
-
-A fake store cannot reproduce the partition-count bookkeeping between the daemon writer and the
-instance writer.
 
 `jit_process_batch_db_test.rs` keeps asserting that the batched specs match fetch-and-group, now
 over the instance.
@@ -313,6 +311,6 @@ Not automated, because it checks end-to-end query timing and logs against runnin
    metrics for a few minutes.
 2. Run `micromegas-query "SELECT count(*) FROM view_instance('measures', '<pid>')" --begin 1h`
    twice. Expected: in `/tmp/analytics.log`, the second run writes no `blocks` instance
-   partition except at the open edge.
+   partition except at the open edge (or a daemon merge landed between the runs).
 3. Run `micromegas-query "SELECT \"streams.tags\", count(*) FROM view_instance('blocks', '<pid>') GROUP BY 1" --begin 1h`.
    Expected: per-tag block counts for that process only.
