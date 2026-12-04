@@ -123,7 +123,7 @@ expand:
 | `count_from_histogram(h)` | `count` |
 | `sum_from_histogram(h)` | `sum`, or NULL when absent |
 | `variance_from_histogram(h)` | NULL (OTLP has no `sum_sq`) |
-| `quantile_from_histogram(h, q)` | walk the cumulative counts of `bucket_list()`; interpolate inside the target bucket, linearly for explicit and the zero bucket, log-linearly (`lower * (upper/lower)^r`, sign-aware) for exponential non-zero buckets; clamp the result to `[min, max]` when present; NULL when `count == 0` |
+| `quantile_from_histogram(h, q)` | walk the cumulative counts of `bucket_list()`; interpolate inside the target bucket, linearly for explicit and the zero bucket, log-linearly (`lower * (upper/lower)^r`, sign-aware) for exponential non-zero buckets; clamp the result to `[min, max]` when present; NULL when `count == 0` (deliberately unlike native, which returns `end`); the ratio argument is handled as in native (array or scalar `Float64`, other scalars error) |
 | `expand_histogram(h)` | one `(bin_center, count)` row per `bucket_list()` entry; center = arithmetic midpoint (explicit, zero bucket), sign-aware geometric midpoint (exponential) |
 
 `otel_histogram_to_jsonb(h) -> Binary` (new, JSONB) returns the decoded histogram for
@@ -160,8 +160,10 @@ must be updated.
 
 ### 4. `sum_histograms` over blobs
 
-`AggregateUDFImpl::return_type` returns the input type: native struct in gives native struct
-out (existing `HistogramAccumulator`); `Binary`/`BinaryView` in gives `Binary` out. For binary
+`AggregateUDFImpl::return_type` returns the native histogram struct for native input
+(existing `HistogramAccumulator`) and `Binary` for `Binary`/`BinaryView` input. For native
+input, `state_fields` is one nullable `make_histogram_arrow_type()` field, matching today's
+`create_udaf` state (built with `format_state_name`, as `MakeHll` does). For binary
 input, `state_fields` is one `Binary` field, and `accumulator()` builds a new
 `OtelHistogramAccumulator` (in `histogram/otel_merge.rs`) holding `Option<OtelHistogram>`.
 `update_batch` and `merge_batch` both decode and fold with `merge(a, b) -> Result<OtelHistogram>`:
@@ -294,7 +296,9 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
     column-filter row, and to the other lists of column-filter view sets in that file (the list
     near the top, the doc comment near :231, and the inline comment near :369-371).
     Also add `otel_histograms` to: the "six view sets carrying a physical `audience` column"
-    comment in `audience_guard.rs:6` (becomes seven); the view_instance view-set list in
+    comment in `audience_guard.rs:6` (becomes seven); the warn string in
+    `rust/public/src/servers/maintenance.rs:294` listing views whose rows the audience-mismatch
+    predicate silently drops; the view_instance view-set list in
     `metadata.rs:273`; the join lists in `view_descriptions/processes.md:4` and `blocks.md:5`.
 
 **Phase C — docs**
@@ -322,6 +326,7 @@ Modified:
 - `rust/datafusion-extensions/src/binary_column_accessor.rs`
 - `rust/analytics/src/lakehouse/{block_partition_spec,view_factory,ownership_rewrite,audience_guard}.rs`
 - `rust/analytics/src/metadata.rs`
+- `rust/public/src/servers/maintenance.rs`
 - `rust/analytics/src/lakehouse/otel/attrs.rs`
 - `rust/analytics/src/lakehouse/mod.rs`
 - `CHANGELOG.md`
@@ -371,11 +376,13 @@ Modified:
   - add a "Metrics (histograms) → `otel_histograms`" mapping subsection, with example queries
     (p95 per minute via `sum_histograms` + `quantile_from_histogram` on delta series, and the
     cumulative latest-point recipe)
+  - in Troubleshooting (:718), add `otel_histograms` to the "`log_entries`/`measures`/`otel_spans`
+    is empty but ingestion returned 200 OK" bullet
   - in Limitations (:696), replace the "Histograms not yet materialized" bullet with v1 limits:
     exemplars not stored, explicit histograms with different bounds can't be merged, and
     cumulative series need the latest-point recipe
 - `mkdocs/docs/query-guide/schema-reference.md`: add an `otel_histograms` section with the
-  column table.
+  column table. Also add `otel_histograms` to the Dictionary Compression list (:691-693).
 - `mkdocs/docs/otlp/index.md`: also update the route table row so metrics feeds `measures` and
   `otel_histograms`.
 - `mkdocs/docs/query-guide/schema-reference.md`: also add an `otel_histograms` row to the Views
