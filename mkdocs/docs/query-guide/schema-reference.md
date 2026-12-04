@@ -14,7 +14,7 @@ Micromegas organizes telemetry data into several views that can be queried using
 |------|-------------|-----------|
 | [`processes`](#processes) | Process metadata and system information | System overview, process tracking |
 | [`streams`](#streams) | Data stream information within processes | Stream debugging, data flow analysis |
-| [`blocks`](#blocks) | Core telemetry block metadata | Low-level data inspection |
+| [`blocks`](#blocks) | Core telemetry block metadata (global, or one process through `view_instance`) | Low-level data inspection |
 | [`log_entries`](#log_entries) | Application log messages with levels | Error tracking, debugging, monitoring |
 | [`log_stats`](#log_stats) | Aggregated log statistics by process, level, and target | Log volume analysis, monitoring trends |
 | [`measures`](#measures) | Numeric metrics and performance data | Performance monitoring, alerting |
@@ -104,6 +104,8 @@ JOIN processes p ON s.process_id = p.process_id;
 ### `blocks`
 
 Core table containing telemetry block metadata with joined process and stream information.
+
+`view_instance('blocks', '<process_id>')` returns the same columns for a single process. It is extracted on demand from the global view, so per-process block and stream statistics don't scan every process's blocks.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -795,6 +797,11 @@ SELECT * FROM view_instance('log_entries', 'process_123')
 
 -- Less efficient for single process
 SELECT * FROM log_entries WHERE process_id = 'process_123'
+```
+
+`blocks` also has per-process instances, with the same columns as the global view:
+```sql
+SELECT "streams.tags", count(*) FROM view_instance('blocks', 'process_123') GROUP BY 1
 ```
 
 ## Next Steps

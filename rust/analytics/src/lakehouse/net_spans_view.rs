@@ -1,5 +1,4 @@
 use super::{
-    blocks_view::BlocksView,
     dataframe_time_bounds::{DataFrameTimeBounds, NamedColumnsTimeBounds},
     jit_partitions::{
         BlockOrder, BucketSizing, JitPartitionConfig, blocks_insert_time_range,
@@ -10,6 +9,7 @@ use super::{
     partition_cache::PartitionCache,
     partition_source_data::{SourceDataBlocksInMemory, hash_to_object_count},
     partitioned_execution_plan::ScanOrdering,
+    process_blocks_view::ProcessBlocksView,
     view::{PartitionSpec, View, ViewMetadata},
     view_factory::{ViewFactory, ViewMaker},
 };
@@ -346,7 +346,7 @@ impl View for NetSpansView {
         )
         .with_context(|| "make_time_converter_from_latest_timing")?;
 
-        let blocks_view = BlocksView::new(lakehouse.default_audience())?;
+        let blocks_view = ProcessBlocksView::new(process.process_id);
         // NetSpansView builds cross-block net span trees, so its JIT partitions must be
         // event-time ordered, not insert-time ordered -- see BlockOrder::EventTime's docs. (Unlike
         // ThreadSpansView, NetSpansView declares no ScanOrdering::Concatenated today, so it does

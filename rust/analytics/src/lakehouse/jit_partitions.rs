@@ -1,5 +1,5 @@
 //! Just-in-time (JIT) partition generation groups a view's source blocks (queried from
-//! `blocks_view` in `ORDER BY insert_time, block_id` order) into `SourceDataBlocksInMemory`
+//! the process's `blocks` instance (`ProcessBlocksView`) in `ORDER BY insert_time, block_id` order) into `SourceDataBlocksInMemory`
 //! partitions no larger than `JitPartitionConfig::max_nb_objects`.
 //!
 //! `JitPartitionConfig::block_order` (see `BlockOrder`) picks between two orderings for the
@@ -31,11 +31,11 @@ use super::{
     blocks_view::BlocksView,
     jit_promotion::{promote_closed_buckets, promotion_candidates},
     lakehouse_context::LakehouseContext,
-    partition_cache::{LivePartitionProvider, QueryPartitionProvider},
     partition_ladder::{
         BucketCount, LADDER, PlannedBucket, align_outward, plan_buckets, select_rung,
     },
     partition_source_data::{PartitionSourceBlock, SourceDataBlocksInMemory},
+    process_blocks_view::ProcessBlocksView,
     view::{View, ViewMetadata},
     write_partition::{PartitionOverlapConflict, RetireMatch},
 };
@@ -55,7 +55,7 @@ use crate::{
     time::TimeRange,
 };
 use anyhow::{Context, Result};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use datafusion::arrow::array::{Int64Array, TimestampNanosecondArray};
 use datafusion::arrow::datatypes::{Schema, TimestampNanosecondType};
 use micromegas_ingestion::data_lake_connection::DataLakeConnection;
@@ -492,7 +492,7 @@ fn split_into_buckets(
 /// `(bucket_start, nb_blocks, nb_objects)` entry per non-empty bucket, ascending.
 async fn fetch_bucket_counts(
     lakehouse: Arc<LakehouseContext>,
-    blocks_view: &BlocksView,
+    blocks: &ProcessBlocksView,
     partitions: &PartitionCache,
     insert_range: TimeRange,
     slice: TimeDelta,
@@ -516,7 +516,7 @@ async fn fetch_bucket_counts(
     let df = instrument_named!(
         query_partitions(
             &lakehouse,
-            blocks_view.get_file_schema(),
+            blocks.get_file_schema(),
             Arc::new(filtered),
             &sql,
         ),
@@ -570,7 +570,7 @@ pub fn process_batch_sql(process_id: &Uuid, stream_tag: &str, range: &TimeRange)
 /// is wrong.
 pub async fn fetch_process_blocks(
     lakehouse: Arc<LakehouseContext>,
-    blocks_view: &BlocksView,
+    blocks: &ProcessBlocksView,
     partitions: &PartitionCache,
     range: &TimeRange,
     process: Arc<ProcessMetadata>,
@@ -582,7 +582,7 @@ pub async fn fetch_process_blocks(
     let df = instrument_named!(
         query_partitions(
             &lakehouse,
-            blocks_view.get_file_schema(),
+            blocks.get_file_schema(),
             Arc::new(filtered),
             &sql,
         ),
@@ -622,7 +622,7 @@ pub async fn fetch_process_blocks(
 /// alongside in the map since it is not part of `StreamMetadata`.
 async fn fetch_stream_metadata_map(
     lakehouse: Arc<LakehouseContext>,
-    blocks_view: &BlocksView,
+    blocks: &ProcessBlocksView,
     partitions: &PartitionCache,
     insert_range: TimeRange,
     process: &ProcessMetadata,
@@ -650,7 +650,7 @@ async fn fetch_stream_metadata_map(
     let df = instrument_named!(
         query_partitions(
             &lakehouse,
-            blocks_view.get_file_schema(),
+            blocks.get_file_schema(),
             Arc::new(filtered),
             &sql,
         ),
@@ -671,22 +671,51 @@ async fn fetch_stream_metadata_map(
     Ok(map)
 }
 
+/// Brings the process's `blocks` instance up to date and returns its partitions over the
+/// returned range, whose lower bound is `query_range.begin` aligned down to `rung`.
+///
+/// The bound is aligned because the generators align `min_insert` outward to their rung and the
+/// later passes filter only by identity and `insert_time`, so blocks in
+/// `[aligned begin, query_range.begin)` must be in the instance too.
+async fn instance_partitions(
+    lakehouse: &Arc<LakehouseContext>,
+    blocks: &ProcessBlocksView,
+    query_range: &TimeRange,
+    rung: TimeDelta,
+) -> Result<(TimeRange, PartitionCache)> {
+    let begin = query_range.begin.duration_trunc(rung)?;
+    blocks
+        .jit_update(
+            lakehouse.clone(),
+            Some(TimeRange::new(begin, query_range.end)),
+        )
+        .await
+        .with_context(|| "updating the process blocks instance")?;
+    let range = TimeRange::new(begin, query_range.end.max(Utc::now()));
+    let partitions = PartitionCache::fetch_overlapping_insert_range_for_view(
+        &lakehouse.lake().db_pool,
+        blocks.get_view_set_name(),
+        blocks.get_view_instance_id(),
+        range,
+    )
+    .await?
+    .filter(
+        &blocks.get_view_set_name(),
+        &blocks.get_view_instance_id(),
+        &blocks.get_file_schema_hash(),
+        range,
+    );
+    Ok((range, partitions))
+}
+
 async fn get_insert_time_range(
     lakehouse: Arc<LakehouseContext>,
-    blocks_view: &BlocksView,
+    blocks: &ProcessBlocksView,
+    partitions: &PartitionCache,
     query_time_range: &TimeRange,
     stream: Arc<StreamMetadata>,
 ) -> Result<Option<TimeRange>> {
-    // we would need a PartitionCache built from event time range and then filtered for insert time range
-    let part_provider = LivePartitionProvider::new(lakehouse.lake().db_pool.clone());
-    let partitions = part_provider
-        .fetch(
-            &blocks_view.get_view_set_name(),
-            &blocks_view.get_view_instance_id(),
-            Some(*query_time_range),
-            blocks_view.get_file_schema_hash(),
-        )
-        .await?;
+    let partitions = partitions.partitions.clone();
     let stream_id = &stream.stream_id;
     let begin_range_iso = query_time_range.begin.to_rfc3339();
     let end_range_iso = query_time_range.end.to_rfc3339();
@@ -699,7 +728,7 @@ async fn get_insert_time_range(
     );
     let rbs = query_partitions(
         &lakehouse,
-        blocks_view.get_file_schema(),
+        blocks.get_file_schema(),
         Arc::new(partitions),
         &sql,
     )
@@ -724,7 +753,7 @@ async fn get_insert_time_range(
 pub async fn generate_stream_jit_partitions_segment(
     config: &JitPartitionConfig,
     lakehouse: Arc<LakehouseContext>,
-    blocks_view: &BlocksView,
+    blocks: &BlocksView,
     partitions: &PartitionCache,
     insert_time_range: &TimeRange,
     stream: Arc<StreamMetadata>,
@@ -748,7 +777,7 @@ pub async fn generate_stream_jit_partitions_segment(
 
     let rbs = query_partitions(
         &lakehouse,
-        blocks_view.get_file_schema(),
+        blocks.get_file_schema(),
         Arc::new(partitions),
         &sql,
     )
@@ -788,7 +817,7 @@ pub async fn generate_stream_jit_partitions_segment(
 pub async fn generate_stream_jit_partitions(
     config: &JitPartitionConfig,
     lakehouse: Arc<LakehouseContext>,
-    blocks_view: &BlocksView,
+    blocks: &ProcessBlocksView,
     query_time_range: &TimeRange,
     stream: Arc<StreamMetadata>,
     process: Arc<ProcessMetadata>,
@@ -796,9 +825,11 @@ pub async fn generate_stream_jit_partitions(
     let BucketSizing::Fixed(slice) = config.bucket_sizing else {
         anyhow::bail!("generate_stream_jit_partitions requires BucketSizing::Fixed");
     };
+    let (_, instance) = instance_partitions(&lakehouse, blocks, query_time_range, slice).await?;
     let insert_time_range = get_insert_time_range(
         lakehouse.clone(),
-        blocks_view,
+        blocks,
+        &instance,
         query_time_range,
         stream.clone(),
     )
@@ -808,16 +839,7 @@ pub async fn generate_stream_jit_partitions(
     }
     let insert_time_range = insert_time_range.with_context(|| "missing insert_time_range")?;
     let insert_time_range = align_outward(insert_time_range, slice)?;
-    let source_partitions = instrument_named!(
-        PartitionCache::fetch_overlapping_insert_range_for_view(
-            &lakehouse.lake().db_pool,
-            blocks_view.get_view_set_name(),
-            blocks_view.get_view_instance_id(),
-            insert_time_range,
-        ),
-        "fetch_overlapping_insert_range_for_view"
-    )
-    .await?;
+    let source_partitions = instance.filter_insert_range(insert_time_range);
 
     let stream_id = stream.stream_id;
     let identity_predicate = format!("stream_id = '{stream_id}'");
@@ -828,7 +850,7 @@ pub async fn generate_stream_jit_partitions(
     } else {
         fetch_bucket_counts(
             lakehouse.clone(),
-            blocks_view,
+            blocks,
             &source_partitions,
             insert_time_range,
             slice,
@@ -866,7 +888,7 @@ pub async fn generate_stream_jit_partitions(
         let df = instrument_named!(
             query_partitions(
                 &lakehouse,
-                blocks_view.get_file_schema(),
+                blocks.get_file_schema(),
                 Arc::new(filtered),
                 &sql,
             ),
@@ -918,26 +940,13 @@ pub async fn generate_stream_jit_partitions(
 pub async fn generate_process_jit_partitions(
     config: &JitPartitionConfig,
     lakehouse: Arc<LakehouseContext>,
-    blocks_view: &BlocksView,
+    blocks: &ProcessBlocksView,
     query_time_range: &TimeRange,
     process: Arc<ProcessMetadata>,
     stream_tag: &str,
 ) -> Result<Vec<JitBucket>> {
     let (rung, finest) = config.rungs(query_time_range);
-    // Get insert time range for all blocks in this process
-    let part_provider = LivePartitionProvider::new(lakehouse.lake().db_pool.clone());
-    let view_set_name = blocks_view.get_view_set_name();
-    let view_instance_id = blocks_view.get_view_instance_id();
-    let partitions = instrument_named!(
-        part_provider.fetch(
-            &view_set_name,
-            &view_instance_id,
-            Some(*query_time_range),
-            blocks_view.get_file_schema_hash(),
-        ),
-        "live_partition_provider_fetch"
-    )
-    .await?;
+    let (_, partitions) = instance_partitions(&lakehouse, blocks, query_time_range, rung).await?;
 
     let process_id = &process.process_id;
     let begin_range_iso = query_time_range.begin.to_rfc3339();
@@ -954,8 +963,8 @@ pub async fn generate_process_jit_partitions(
     let df = instrument_named!(
         query_partitions(
             &lakehouse,
-            blocks_view.get_file_schema(),
-            Arc::new(partitions),
+            blocks.get_file_schema(),
+            Arc::new(partitions.partitions.clone()),
             &sql,
         ),
         "query_partitions"
@@ -982,16 +991,7 @@ pub async fn generate_process_jit_partitions(
         rung,
     )?;
 
-    let source_partitions = instrument_named!(
-        PartitionCache::fetch_overlapping_insert_range_for_view(
-            &lakehouse.lake().db_pool,
-            blocks_view.get_view_set_name(),
-            blocks_view.get_view_instance_id(),
-            insert_time_range,
-        ),
-        "fetch_overlapping_insert_range_for_view"
-    )
-    .await?;
+    let source_partitions = partitions.filter_insert_range(insert_time_range);
 
     let identity_predicate =
         format!(r#"process_id = '{process_id}' AND array_has( "streams.tags", '{stream_tag}' )"#);
@@ -1002,7 +1002,7 @@ pub async fn generate_process_jit_partitions(
     } else {
         fetch_bucket_counts(
             lakehouse.clone(),
-            blocks_view,
+            blocks,
             &source_partitions,
             insert_time_range,
             finest,
@@ -1014,7 +1014,7 @@ pub async fn generate_process_jit_partitions(
 
     let stream_metadata = fetch_stream_metadata_map(
         lakehouse.clone(),
-        blocks_view,
+        blocks,
         &source_partitions,
         insert_time_range,
         &process,
@@ -1037,7 +1037,7 @@ pub async fn generate_process_jit_partitions(
     for batch_range in windows {
         let blocks = fetch_process_blocks(
             lakehouse.clone(),
-            blocks_view,
+            blocks,
             &source_partitions,
             &batch_range,
             process.clone(),
@@ -1484,7 +1484,7 @@ pub async fn update_insert_time_jit_view(
 ) -> Result<()> {
     let config = JitPartitionConfig::default();
     let query_rung = select_rung(query_range);
-    let blocks_view = BlocksView::new(lakehouse.default_audience())?;
+    let blocks_view = ProcessBlocksView::new(process.process_id);
     let buckets = generate_process_jit_partitions(
         &config,
         lakehouse.clone(),

@@ -1,4 +1,4 @@
-One row per block, the unit of telemetry upload, with the owning stream and process columns joined in (`streams.*`, `processes.*`). Global view only; query it as a plain table.
+One row per block, the unit of telemetry upload, with the owning stream and process columns joined in (`streams.*`, `processes.*`). Query it as a plain table for all processes, or use `view_instance('blocks', process_id)` for the blocks and stream statistics of one process (same columns).
 
 - Use it for low-level inspection: what was uploaded, when, how big, how many objects. Prefer `log_entries`, `measures` or `log_stats` for analysis.
 - Filter on the joined `streams.tags` (`array_has("streams.tags", 'log')`) to restrict to one kind of data. Column names containing a dot must be double-quoted.

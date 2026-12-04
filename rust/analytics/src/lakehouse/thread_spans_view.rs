@@ -1,5 +1,4 @@
 use super::{
-    blocks_view::BlocksView,
     dataframe_time_bounds::{DataFrameTimeBounds, NamedColumnsTimeBounds},
     jit_partitions::{
         BlockOrder, BucketSizing, JitPartitionConfig, blocks_insert_time_range,
@@ -9,6 +8,7 @@ use super::{
     partition_cache::PartitionCache,
     partition_source_data::{SourceDataBlocksInMemory, hash_to_object_count},
     partitioned_execution_plan::{OrderingBounds, ScanOrdering},
+    process_blocks_view::ProcessBlocksView,
     view::{PartitionSpec, ScanSortColumn, View, ViewMetadata},
     view_factory::{ViewFactory, ViewMaker},
 };
@@ -387,7 +387,7 @@ impl View for ThreadSpansView {
             last_block_end_time,
         )
         .with_context(|| "make_time_converter_from_latest_timing")?;
-        let blocks_view = BlocksView::new(lakehouse.default_audience())?;
+        let blocks_view = ProcessBlocksView::new(process.process_id);
         // ThreadSpansView builds cross-block call trees and declares ScanOrdering::Concatenated
         // over `begin` (see get_scan_output_ordering below), so its JIT partitions must be
         // event-time ordered, not insert-time ordered -- see BlockOrder::EventTime's docs.

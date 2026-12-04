@@ -340,12 +340,22 @@ async fn settle_units(
     }
 }
 
-/// Brings the on-demand sources up to date over `range`, then snapshots every view's partitions
+/// Which views' partitions an on-demand view's probe and extract sessions can see.
+#[derive(Debug, Clone)]
+pub enum SnapshotScope {
+    /// Every view's partitions (the extract is an arbitrary SQL query over the lakehouse).
+    AllViews,
+    /// Only the listed views' partitions, for an extract known to read nothing else.
+    Views(Vec<ViewMetadata>),
+}
+
+/// Brings the on-demand sources up to date over `range`, then snapshots the partitions of `scope`
 /// over it. The extract and count sessions read the snapshot and cannot refresh upstream
 /// themselves.
 async fn snapshot_sources(
     lakehouse: &Arc<LakehouseContext>,
     on_demand_sources: &[Arc<dyn View>],
+    scope: &SnapshotScope,
     range: TimeRange,
 ) -> Result<Arc<PartitionCache>> {
     for source in on_demand_sources {
@@ -356,9 +366,28 @@ async fn snapshot_sources(
                 format!("refreshing on-demand source {}", source.get_view_set_name())
             })?;
     }
-    Ok(Arc::new(
-        PartitionCache::fetch_overlapping_insert_range(&lakehouse.lake().db_pool, range).await?,
-    ))
+    let pool = &lakehouse.lake().db_pool;
+    match scope {
+        SnapshotScope::AllViews => Ok(Arc::new(
+            PartitionCache::fetch_overlapping_insert_range(pool, range).await?,
+        )),
+        SnapshotScope::Views(views) => {
+            let mut partitions = vec![];
+            for view in views {
+                let cache = PartitionCache::fetch_overlapping_insert_range_for_view(
+                    pool,
+                    view.view_set_name.clone(),
+                    view.view_instance_id.clone(),
+                    range,
+                )
+                .await?;
+                partitions.extend(cache.partitions);
+            }
+            let mut cache = PartitionCache::empty(range);
+            cache.partitions = partitions;
+            Ok(Arc::new(cache))
+        }
+    }
 }
 
 fn is_overlap_conflict(err: &anyhow::Error) -> bool {
@@ -481,6 +510,7 @@ async fn resolve_conflict(
     view: &Arc<dyn View>,
     on_demand_sources: &[Arc<dyn View>],
     extract_sources: &[ViewMetadata],
+    scope: &SnapshotScope,
     max_jit_src_bytes: i64,
     view_meta: &ViewMetadata,
     unit: &Unit,
@@ -505,7 +535,7 @@ async fn resolve_conflict(
     };
     if !contains(*snapshot_range, grown.range) {
         *snapshot_range = hull(*snapshot_range, grown.range);
-        *cache = snapshot_sources(lakehouse, on_demand_sources, *snapshot_range).await?;
+        *cache = snapshot_sources(lakehouse, on_demand_sources, scope, *snapshot_range).await?;
     }
     let (spec, verdict) = probe_unit(lakehouse, view, view_meta, cache, grown, &rows).await?;
     match verdict {
@@ -551,14 +581,15 @@ fn default_grace() -> TimeDelta {
 ///
 /// `on_demand_sources` are refreshed over the range the units cover before source partitions are
 /// snapshotted. `extract_sources` are the views the extract query scans, whose snapshotted
-/// partitions measure the source bytes of a range against `max_jit_src_bytes`. `view` is owned
-/// because promotion hands it to `create_merged_partition`.
+/// partitions measure the source bytes of a range against `max_jit_src_bytes`. `scope` bounds the
+/// partitions snapshotted for the probe and extract sessions. `view` is owned because promotion hands it to `create_merged_partition`.
 #[span_fn]
 pub async fn update_on_demand_view(
     lakehouse: Arc<LakehouseContext>,
     view: Arc<dyn View>,
     on_demand_sources: &[Arc<dyn View>],
     extract_sources: &[ViewMetadata],
+    scope: &SnapshotScope,
     max_jit_src_bytes: i64,
     query_range: TimeRange,
 ) -> Result<()> {
@@ -587,7 +618,7 @@ pub async fn update_on_demand_view(
         .map(|u| u.range)
         .reduce(hull)
         .with_context(|| "planned buckets without units")?;
-    let mut cache = snapshot_sources(&lakehouse, on_demand_sources, snapshot_range).await?;
+    let mut cache = snapshot_sources(&lakehouse, on_demand_sources, scope, snapshot_range).await?;
     let mut src_partitions = source_partitions(&cache, extract_sources);
 
     let mut verdicts = Vec::with_capacity(units.len());
@@ -621,6 +652,7 @@ pub async fn update_on_demand_view(
                     &view,
                     on_demand_sources,
                     extract_sources,
+                    scope,
                     max_jit_src_bytes,
                     &view_meta,
                     unit,
