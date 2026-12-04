@@ -199,7 +199,7 @@ Histogram and ExponentialHistogram data points land in `otel_histograms`, one ro
 | `bucket_counts` / `explicit_bounds`, or `scale` / `zero_count` / `zero_threshold` / `positive` / `negative` | `histogram` |
 | data point `attributes` | `properties` |
 
-A data point flagged `NO_RECORDED_VALUE`, with `time_unix_nano = 0`, or with `bucket_counts` that do not match `explicit_bounds` is dropped with a debug log.
+A data point flagged `NO_RECORDED_VALUE`, with `time_unix_nano = 0`, with `bucket_counts` that do not match `explicit_bounds`, or an ExponentialHistogram `scale` outside [-10, 20] is dropped with a debug log.
 
 **p95 per minute, for a delta series:**
 

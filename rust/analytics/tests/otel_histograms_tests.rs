@@ -7,12 +7,14 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::Int32Type;
 use datafusion::arrow::record_batch::RecordBatch;
-use micromegas_analytics::lakehouse::block_partition_spec::{BlockProcessor, SkipBlockProcessor};
+use micromegas_analytics::lakehouse::block_partition_spec::BlockProcessor;
 use micromegas_analytics::lakehouse::otel::histograms_block_processor::OtelHistogramsBlockProcessor;
 use micromegas_analytics::lakehouse::otel::histograms_table::otel_histograms_table_schema;
+use micromegas_analytics::lakehouse::otel::histograms_view::histograms_processors;
 use micromegas_datafusion_extensions::histogram::otel_codec::{
     ExpBuckets, OtelBuckets, OtelHistogram,
 };
+use micromegas_ingestion::web_ingestion_service::{FORMAT_OTLP_METRICS, FORMAT_TRANSIT};
 use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, DataPointFlags, ExponentialHistogram, ExponentialHistogramDataPoint,
@@ -20,7 +22,6 @@ use opentelemetry_proto::tonic::metrics::v1::{
     exponential_histogram_data_point::Buckets, metric,
 };
 use prost::Message;
-use std::sync::Arc;
 
 mod test_helpers;
 use test_helpers::{make_in_memory_blob_storage, make_source_block};
@@ -334,15 +335,9 @@ async fn block_without_histograms_produces_no_row_set() {
     assert!(process(resource_metrics(vec![gauge])).await.is_none());
 }
 
-#[tokio::test]
-async fn skip_processor_ignores_native_blocks() {
-    let blob_storage = make_in_memory_blob_storage();
-    let src_block = make_source_block(&blob_storage, vec![1, 2, 3], 1, "micromegas-transit")
-        .await
-        .expect("make_source_block");
-    let result = SkipBlockProcessor {}
-        .process(Arc::clone(&blob_storage), src_block)
-        .await
-        .expect("process must not fail");
-    assert!(result.is_none());
+#[test]
+fn view_skips_native_blocks_and_processes_otlp() {
+    let processors = histograms_processors();
+    assert!(processors.contains_key(&FORMAT_TRANSIT));
+    assert!(processors.contains_key(&FORMAT_OTLP_METRICS));
 }

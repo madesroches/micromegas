@@ -44,7 +44,7 @@ lazy_static::lazy_static! {
 
 /// The `metrics` stream tag also covers native transit streams, which have no histogram rows;
 /// skipping them explicitly avoids a warning per native block.
-fn histograms_processors() -> Arc<BlockProcessorMap> {
+pub fn histograms_processors() -> Arc<BlockProcessorMap> {
     let mut m: BlockProcessorMap = HashMap::new();
     m.insert(
         FORMAT_OTLP_METRICS,
