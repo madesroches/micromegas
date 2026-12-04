@@ -105,8 +105,7 @@ The view set is `blocks` and the instance id is the process id (`Uuid`).
   - `record_count = global_blocks_count(&existing_partitions.partitions, range)`, a pure
     function. It sums `hash_to_object_count(source_data_hash)` over the global `blocks`
     partitions whose file schema hash is current and that intersect `range` under
-    `RangeConvention::Aligned`. No query runs; the user asked for exactly this, so the freshness
-    check costs metadata only.
+    `RangeConvention::Aligned`.
   - The returned `SqlPartitionSpec` has:
     - `ctx` = `query_partitions_context(lakehouse, blocks_view_schema(), <those same global partitions>)`.
     - extract query: `SELECT * FROM source WHERE process_id = '{pid}' AND insert_time >= '{begin}' AND insert_time < '{end}'`.
@@ -229,7 +228,7 @@ consumer jit_update(query_range)
 8. `CHANGELOG.md`: add an Unreleased entry for the additive SQL change
    (`view_instance('blocks', process_id)`), with a **Minor breaking change** clause naming the
    re-signed functions: `generate_process_jit_partitions`, `generate_stream_jit_partitions`,
-   `fetch_process_blocks`, `update_insert_time_jit_view`, and `update_on_demand_view` (now takes
+   `fetch_process_blocks`, and `update_on_demand_view` (now takes
    `SnapshotScope`).
 9. Docs (see Documentation), then `cargo fmt` and `cargo clippy --workspace -- -D warnings`.
 
@@ -306,6 +305,12 @@ No-DB unit tests in `rust/analytics/tests/process_blocks_view_tests.rs`:
 - `BlocksViewMaker`: `global` returns the global view, a UUID returns an instance whose view set
   is `blocks` and whose instance id is that UUID, and a non-UUID is an error.
 - `ProcessBlocksView::get_update_group()` is `None`, and its schema equals `blocks_view_schema()`.
+- `global_blocks_count` composed with `plan_units`/`judge_unit` over constructed rows and
+  partitions (copy the `row` and `source_partition` helpers from `on_demand_jit_tests.rs`):
+  - a global partition straddling several buckets leaves each bucket Covered once written with
+    its probe;
+  - a promoted row whose summed hash over-counts is judged Stale against the coarse probe;
+  - the rewritten coarse row is Covered on a later finer-rung plan (the unit grows to contain it).
 
 `jit_process_batch_db_test.rs` keeps asserting that the batched specs match fetch-and-group, now
 over the instance.
@@ -321,3 +326,17 @@ Not automated, because it checks end-to-end query timing and logs against runnin
    partition except at the open edge (or a daemon merge landed between the runs).
 3. Run `micromegas-query "SELECT \"streams.tags\", count(*) FROM view_instance('blocks', '<pid>') GROUP BY 1" --begin 1h`.
    Expected: per-tag block counts for that process only.
+
+## Open Questions
+
+- Instance range `[query.begin, now]` makes a cold historical query extract every global blocks
+  partition from `query.begin` to now (process_id cannot prune row groups), where today pass 1
+  reads only partitions overlapping the query. Apply the proposed fix: bound the instance's upper
+  insert edge by metadata (max `end_insert_time` of global blocks partitions overlapping the
+  query, or `processes.last_update_time` + margin) instead of `now`? Otherwise, correct the
+  Trade-offs bullet to state the cold-extract cost.
+- After a coarser daemon merge, each finer instance bucket the merged global partition straddles
+  is a separate stale unit re-reading most of the merged file (128K-row groups, no page indexes,
+  so `insert_time` pruning barely helps). Apply the proposed fix: coalesce consecutive stale units
+  sharing a straddling source partition into one write? Otherwise, correct the "bounded by
+  `insert_time` row-group pruning" claim and accept the repeated-read cost.
