@@ -131,49 +131,24 @@ impl BlockProcessor for OtelHistogramsBlockProcessor {
                 match metric.data.as_ref() {
                     Some(Data::Histogram(h)) => {
                         for dp in &h.data_points {
-                            if is_no_recorded_value(dp.flags, name) {
-                                continue;
-                            }
-                            let Some(histogram) = otel_histogram_from_point(dp) else {
-                                debug!(
-                                    "OTel histogram data point dropped (bucket_counts/explicit_bounds mismatch): name={name}"
-                                );
-                                continue;
-                            };
-                            builder.append(RowInputs {
-                                scope_name: &scope_name,
-                                metric_name: name,
-                                unit,
-                                aggregation_temporality: h.aggregation_temporality,
-                                time_unix_nano: dp.time_unix_nano,
-                                start_time_unix_nano: dp.start_time_unix_nano,
-                                attributes: &dp.attributes,
-                                histogram: &histogram,
-                            })?;
+                            builder.append_point(
+                                (&scope_name, name, unit, h.aggregation_temporality),
+                                (dp.flags, dp.time_unix_nano, dp.start_time_unix_nano),
+                                &dp.attributes,
+                                otel_histogram_from_point(dp),
+                                "bucket_counts/explicit_bounds mismatch",
+                            )?;
                         }
                     }
                     Some(Data::ExponentialHistogram(h)) => {
                         for dp in &h.data_points {
-                            if is_no_recorded_value(dp.flags, name) {
-                                continue;
-                            }
-                            let Some(histogram) = otel_histogram_from_exp_point(dp) else {
-                                debug!(
-                                    "OTel histogram data point dropped (scale {} out of range): name={name}",
-                                    dp.scale
-                                );
-                                continue;
-                            };
-                            builder.append(RowInputs {
-                                scope_name: &scope_name,
-                                metric_name: name,
-                                unit,
-                                aggregation_temporality: h.aggregation_temporality,
-                                time_unix_nano: dp.time_unix_nano,
-                                start_time_unix_nano: dp.start_time_unix_nano,
-                                attributes: &dp.attributes,
-                                histogram: &histogram,
-                            })?;
+                            builder.append_point(
+                                (&scope_name, name, unit, h.aggregation_temporality),
+                                (dp.flags, dp.time_unix_nano, dp.start_time_unix_nano),
+                                &dp.attributes,
+                                otel_histogram_from_exp_point(dp),
+                                "scale out of range",
+                            )?;
                         }
                     }
                     _ => {}
@@ -278,6 +253,33 @@ impl HistogramsRowBuilder {
             insert_time_nanos,
             process,
         }
+    }
+
+    fn append_point(
+        &mut self,
+        (scope_name, metric_name, unit, aggregation_temporality): (&str, &str, &str, i32),
+        (flags, time_unix_nano, start_time_unix_nano): (u32, u64, u64),
+        attributes: &[KeyValue],
+        histogram: Option<OtelHistogram>,
+        drop_reason: &str,
+    ) -> Result<()> {
+        if is_no_recorded_value(flags, metric_name) {
+            return Ok(());
+        }
+        let Some(histogram) = histogram else {
+            debug!("OTel histogram data point dropped ({drop_reason}): name={metric_name}");
+            return Ok(());
+        };
+        self.append(RowInputs {
+            scope_name,
+            metric_name,
+            unit,
+            aggregation_temporality,
+            time_unix_nano,
+            start_time_unix_nano,
+            attributes,
+            histogram: &histogram,
+        })
     }
 
     fn append(&mut self, row: RowInputs<'_>) -> Result<()> {

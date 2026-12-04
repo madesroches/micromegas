@@ -1170,7 +1170,7 @@ variance_from_histogram(histogram)
 
 **Parameters:**
 
-- `histogram` (Histogram): Histogram to analyze
+- `histogram` (Histogram struct or `otel_histograms.histogram` blob): Histogram to analyze
 
 **Returns:** `Float64` - Variance of the histogram data. Always `NULL` for an `otel_histograms.histogram` blob, since OTLP carries no sum of squares.
 

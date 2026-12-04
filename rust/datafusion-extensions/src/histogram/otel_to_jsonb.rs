@@ -2,7 +2,9 @@ use super::otel_codec::{ExpBuckets, OtelBuckets, OtelHistogram, decode_column};
 use datafusion::arrow::array::BinaryBuilder;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{ColumnarValue, ScalarUDF, SimpleScalarUDF, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarUDF, Signature, SimpleScalarUDF, TypeSignature, Volatility,
+};
 use jsonb::{Number, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -96,10 +98,10 @@ fn otel_histogram_to_jsonb(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 pub fn make_otel_histogram_to_jsonb_udf() -> ScalarUDF {
     ScalarUDF::from(SimpleScalarUDF::new_with_signature(
         NAME,
-        datafusion::logical_expr::Signature::one_of(
+        Signature::one_of(
             vec![
-                datafusion::logical_expr::TypeSignature::Exact(vec![DataType::Binary]),
-                datafusion::logical_expr::TypeSignature::Exact(vec![DataType::BinaryView]),
+                TypeSignature::Exact(vec![DataType::Binary]),
+                TypeSignature::Exact(vec![DataType::BinaryView]),
             ],
             Volatility::Immutable,
         ),

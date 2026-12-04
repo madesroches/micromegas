@@ -593,7 +593,7 @@ quantile_from_histogram(histogram, quantile)
 `histogram` can also be an `otel_histograms.histogram` blob.
 
 **Arguments:**
-- `histogram`: `Struct` - Histogram data structure
+- `histogram`: `Struct` or `Binary` - Histogram struct or `otel_histograms.histogram` blob
 - `quantile`: `Float64` - Quantile value between 0.0 and 1.0
 
 **Returns:** `Float64` - The calculated quantile value
@@ -613,7 +613,7 @@ variance_from_histogram(histogram)
 ```
 
 **Arguments:**
-- `histogram`: `Struct` - Histogram data structure
+- `histogram`: `Struct` or `Binary` - Histogram struct or `otel_histograms.histogram` blob
 
 **Returns:** `Float64` - The calculated variance
 
@@ -626,7 +626,7 @@ count_from_histogram(histogram)
 ```
 
 **Arguments:**
-- `histogram`: `Struct` - Histogram data structure
+- `histogram`: `Struct` or `Binary` - Histogram struct or `otel_histograms.histogram` blob
 
 **Returns:** `Int64` - The total count of observations
 
@@ -639,7 +639,7 @@ sum_from_histogram(histogram)
 ```
 
 **Arguments:**
-- `histogram`: `Struct` - Histogram data structure
+- `histogram`: `Struct` or `Binary` - Histogram struct or `otel_histograms.histogram` blob
 
 **Returns:** `Float64` - The sum of all observations
 

@@ -216,10 +216,10 @@ ORDER BY minute
 
 ```sql
 WITH latest AS (
-  SELECT DISTINCT ON (process_id, properties) histogram
+  SELECT DISTINCT ON (process_id, target, properties) histogram
   FROM otel_histograms
   WHERE name = 'http.server.request.duration' AND aggregation_temporality = 2
-  ORDER BY process_id, properties, time DESC
+  ORDER BY process_id, target, properties, time DESC
 )
 SELECT quantile_from_histogram(sum_histograms(histogram), 0.95) AS p95
 FROM latest
