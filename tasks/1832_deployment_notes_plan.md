@@ -1,0 +1,203 @@
+# Server-Side Deployment Notes Plan
+
+**GitHub Issue**: https://github.com/madesroches/micromegas/issues/1832
+
+## Overview
+
+Move deployment-wide query guidance (environment conventions, which subset view to prefer over
+`log_entries`, row counts and stricter windows for the largest views) from the per-user
+`~/.micromegas/query-notes.md` file to the server. A new `deployment_notes` setting holds a
+markdown document edited on the admin Settings page, a new `deployment_notes()` table function
+serves it to every caller, and the `micromegas-query` skill reads it together with the view set
+names in its first query. Everyone querying a deployment then sees the same notes, with no
+out-of-band distribution.
+
+## Current State
+
+- **Settings registry** — `rust/public/src/settings.rs`. `SettingKind` (`Bool`, `Count`,
+  `NameList`, `Days`, `TagHorizons`, `DataFusionConfig`) drives validation in
+  `SettingSpec::validate`; `SETTINGS` lists the registered keys; `DbOverrides::from_rows` parses
+  each stored row into a typed field (an unhandled registered key hits the
+  `other => bail!(...)` arm); `DbOverrides::stored_keys` lists keys that have a row;
+  `SettingsSource` resolves DB row → env var → default through the `SnapshotSource` TTL cache
+  (`MICROMEGAS_AUTH_CACHE_TTL_SECONDS`).
+- **Settings REST surface** — `rust/analytics-web-srv/src/settings.rs` serves
+  `GET /api/settings` and `PUT`/`DELETE /api/settings/{key}` generically from `SETTINGS`
+  (`kind: spec.kind.as_str()`), admin-gated, with `updated_by` and the control-plane audit log.
+  No kind-specific code there.
+- **Settings page** — `analytics-web-app/src/routes/SettingsPage.tsx` (`ValueView` per kind,
+  `EditDialog` with one input per kind, `GROUPS` by key prefix) and
+  `analytics-web-app/src/lib/settings-api.ts` (`SettingKind`, `SettingValue` unions).
+- **flight-sql session** — `FlightSqlServiceImpl` (`rust/public/src/servers/flight_sql_service_impl.rs`)
+  already holds `settings: Arc<SettingsSource>`. It builds the per-query `SessionContext` with
+  `make_session_context` in two places: the `do_get` execute path (~line 950) and the
+  prepared-statement path (~line 1696). Lakehouse UDTFs are registered in
+  `register_lakehouse_functions` (`rust/analytics/src/lakehouse/query.rs`), in the `analytics`
+  crate, which cannot see `SettingsSource` (it lives in the `micromegas` crate above it).
+- **UDTF precedent** — `list_view_sets_table_function.rs` / `list_audience_grants_table_function.rs`:
+  a `TableFunctionImpl` returning a lazy `TableProvider` whose async `scan` builds a
+  `MemorySourceConfig`.
+- **Skill** — `rust/public/src/servers/mcp/skills/micromegas-query/SKILL.md` (canonical, served
+  over MCP) and its copy `claude-plugin/skills/micromegas-query/SKILL.md` (synced by
+  `build/sync_claude_plugin_skills.py`; a Rust test fails when they differ; bump
+  `claude-plugin/.claude-plugin/plugin.json` `version` on change). Its `## Deployment notes`
+  section reads `~/.micromegas/query-notes.md` and lets it only tighten a `description`; the
+  first step of `## Available views` is `SELECT view_set_name FROM list_view_sets() LIMIT 100`.
+
+## Design
+
+### Setting
+
+In `rust/public/src/settings.rs`:
+
+- `pub const DEPLOYMENT_NOTES: &str = "deployment_notes";`
+- `SettingKind::Markdown` — "JSON string holding a markdown document", `as_str() == "markdown"`.
+  `validate` accepts any JSON string and rejects everything else.
+- `SETTINGS` entry: `env_var: None`, `kind: Markdown`, `default: "\"\""`, description along the
+  lines of "Markdown notes about this deployment for everyone querying it (environment
+  conventions, preferred views, row counts, stricter time windows). Served by
+  `deployment_notes()` and read by the micromegas-query skill."
+- `DbOverrides.deployment_notes: Option<Arc<str>>`, filled in `from_rows`, listed in
+  `stored_keys`.
+- `SettingsSource::deployment_notes(&self) -> Result<Option<Arc<str>>>` — the stored value, or
+  `None` when unset **or** when the stored value is blank (whitespace only), so a saved empty
+  editor behaves like no notes. No env tier.
+
+### `deployment_notes()` table function
+
+New file `rust/public/src/servers/deployment_notes_table_function.rs` (in the `micromegas`
+crate, next to its only caller, because it needs `SettingsSource`):
+
+- `DeploymentNotesTableFunction { settings: Arc<SettingsSource> }` implementing
+  `TableFunctionImpl`; rejects any argument.
+- Its provider's schema: one column `body: Utf8`, non-nullable.
+- `scan` awaits `settings.deployment_notes()`; `Some(text)` → one row, `None` → zero rows. A
+  settings load error is returned as a `DataFusionError::External` (the query fails; it never
+  pretends there are no notes).
+- `pub fn register_deployment_notes(ctx: &SessionContext, settings: Arc<SettingsSource>)` —
+  called by `FlightSqlServiceImpl` right after both `make_session_context` calls, so execution
+  and prepared-statement planning see the same function. Registered for every caller, not
+  admin-gated (the notes are meant for everyone who can query).
+
+Not routed through `SessionConfigurator`: that seam is also used for materialization sessions,
+where the function has no purpose.
+
+### Admin page
+
+- `settings-api.ts`: add `'markdown'` to `SettingKind` and `string` to `SettingValue`.
+- `SettingsPage.tsx`:
+  - `GROUPS`: add `{ prefix: 'deployment_', title: 'Query guidance' }`.
+  - `ValueView` for `markdown`: "empty" (muted) when blank, otherwise the first few lines in a
+    `whitespace-pre-wrap` monospace block clamped to a small height (raw text, no markdown
+    rendering).
+  - `EditDialog`: a `markdownText` state and a monospace `<textarea>` (~16 rows) for the
+    `markdown` kind; the dialog widens (`max-w-3xl` instead of `max-w-md`) for this kind only.
+    Always valid input.
+
+### Skill
+
+In the canonical `SKILL.md`:
+
+- `## Available views` first step becomes the combined read:
+
+  ```
+  micromegas-query "SELECT 'notes' AS kind, body AS text FROM deployment_notes() UNION ALL SELECT 'view_set', view_set_name FROM list_view_sets() LIMIT 200" --begin 1h --format json
+  ```
+
+  If it fails because `deployment_notes` does not exist (older server), run the names-only
+  `list_view_sets()` read instead. The second step (descriptions for selected views) is
+  unchanged.
+- `## Deployment notes` is rewritten: the `notes` row is operator-written guidance for this
+  deployment with the **same authority as view descriptions** (binding, like rule 7), not the
+  "can only tighten" rule. `~/.micromegas/query-notes.md` stays as an optional **personal**
+  overlay that keeps the "can only tighten" rule; deployment-wide facts belong in the setting.
+- Run `build/sync_claude_plugin_skills.py`, bump the plugin `version`.
+
+## Implementation Steps
+
+1. `rust/public/src/settings.rs`: `DEPLOYMENT_NOTES`, `SettingKind::Markdown`, registry entry,
+   `DbOverrides` field + `from_rows` + `stored_keys`, `SettingsSource::deployment_notes`.
+2. `rust/public/src/servers/deployment_notes_table_function.rs` + `pub mod` in
+   `rust/public/src/servers/mod.rs`.
+3. `rust/public/src/servers/flight_sql_service_impl.rs`: call `register_deployment_notes` after
+   both `make_session_context` calls.
+4. Tests (see Testing Strategy).
+5. `analytics-web-app/src/lib/settings-api.ts`, `analytics-web-app/src/routes/SettingsPage.tsx`,
+   `analytics-web-app/src/routes/__tests__/SettingsPage.test.tsx`.
+6. Skill edit, sync, plugin version bump.
+7. Docs and changelog (see Documentation).
+
+## Files to Modify
+
+- `rust/public/src/settings.rs`
+- `rust/public/src/servers/mod.rs`
+- `rust/public/src/servers/deployment_notes_table_function.rs` (new)
+- `rust/public/src/servers/flight_sql_service_impl.rs`
+- `rust/public/tests/settings_tests.rs`
+- `rust/public/tests/deployment_notes_tests.rs` (new)
+- `analytics-web-app/src/lib/settings-api.ts`
+- `analytics-web-app/src/routes/SettingsPage.tsx`
+- `analytics-web-app/src/routes/__tests__/SettingsPage.test.tsx`
+- `rust/public/src/servers/mcp/skills/micromegas-query/SKILL.md`
+- `claude-plugin/skills/micromegas-query/SKILL.md` (synced)
+- `claude-plugin/.claude-plugin/plugin.json`
+- `mkdocs/docs/admin/authorization.md`, `mkdocs/docs/admin/web-app.md`,
+  `mkdocs/docs/admin/functions-reference.md`
+- `CHANGELOG.md`
+
+## Trade-offs
+
+- **Setting vs. a dedicated table.** The settings table already gives admin gating,
+  `updated_by`, reset, audit and the replica-wide TTL cache; a new table would duplicate all of
+  it for one document.
+- **UDTF in the `micromegas` crate vs. `register_lakehouse_functions`.** Putting it in
+  `analytics` would mean threading a settings abstraction through `CallerContext` or the
+  configurator for a single function; registering it next to the one holder of
+  `SettingsSource` is the smaller change.
+- **Raw textarea vs. a markdown editor/preview.** A textarea is enough for an admin-only form
+  and adds no dependency.
+
+## Decisions
+
+- Blank stored notes are treated as unset: `deployment_notes()` returns no row.
+- `~/.micromegas/query-notes.md` is kept as a personal, tighten-only overlay rather than
+  dropped, so existing users' files keep working while deployment facts move to the setting.
+
+## Documentation
+
+- `mkdocs/docs/admin/authorization.md` `## Settings`: list `deployment_notes` among the settings
+  with no environment variable (reverts to empty on reset).
+- `mkdocs/docs/admin/web-app.md` `## Settings`: add `deployment_notes` to the list and "a
+  multi-line text editor" to the dialog kinds.
+- `mkdocs/docs/admin/functions-reference.md`: a `deployment_notes()` section (caller-scoped
+  note like `list_audience_grants()`: available to every caller; one `body` column; no row when
+  unset; refresh latency of one settings cache TTL).
+- `CHANGELOG.md` Unreleased entry.
+
+## Testing Strategy
+
+All no-DB unit tests:
+
+- `rust/public/tests/settings_tests.rs`: `Markdown` validation accepts a string (including
+  empty) and rejects a number / array / object; `DbOverrides::from_rows` with a
+  `deployment_notes` row fills the field and lists it in `stored_keys`;
+  `SettingsSource::with_overrides` → `deployment_notes()` returns `None` when unset, `None` when
+  blank, `Some` with the text otherwise.
+- `rust/public/tests/deployment_notes_tests.rs`: a plain `SessionContext` with
+  `register_deployment_notes` over `SettingsSource::with_overrides`; `SELECT * FROM
+  deployment_notes()` returns one `body` row when set and zero rows when unset; the skill's
+  `UNION ALL` shape plans against a stub `list_view_sets`-like table (or a `VALUES` stand-in) to
+  pin the `Utf8` type compatibility; passing an argument is an error.
+- `SettingsPage.test.tsx`: a `markdown` entry renders the preview; editing it opens a textarea
+  and `setSetting` is called with the typed string.
+- Existing skill-sync test covers the SKILL.md copy.
+
+## Manual Verification
+
+Wiring into flight-sql (no unit test builds a full `FlightSqlServiceImpl` session):
+
+1. `python3 local_test_env/ai_scripts/start_services.py --monolith`.
+2. `micromegas-query "SELECT * FROM deployment_notes()" --begin 1h` → `no data`.
+3. Set the notes in Admin → Settings (or `PUT /api/settings/deployment_notes` with a JSON
+   string), wait one cache TTL, rerun → one row with the text.
+4. Run the skill's combined query → a `notes` row followed by `view_set` rows.
