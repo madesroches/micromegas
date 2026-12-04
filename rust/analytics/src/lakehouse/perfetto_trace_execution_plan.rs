@@ -403,9 +403,11 @@ fn format_thread_spans_query(stream_id: &str, time_range: &TimeRange) -> String 
 
 /// Generate thread spans with parallel JIT and sequential writing.
 ///
-/// JIT partition locking is per-(view_set_name, view_instance_id), and each thread
-/// has a unique stream_id used as view_instance_id. This means different threads
-/// get different lock keys, making parallel JIT safe.
+/// `thread_spans` JIT locking is per-(view_set_name, view_instance_id), and each thread
+/// has a unique stream_id used as view_instance_id, so different threads get different
+/// lock keys. Each refresh also refreshes the process's shared `blocks` instance, so
+/// concurrent refreshes of it can overlap; `update_on_demand_view` resolves that by
+/// having the loser re-probe and drop its write when the winner already covers the unit.
 ///
 /// Strategy:
 /// - Spawn tasks with spawn_with_context() for true multi-threaded parallelism

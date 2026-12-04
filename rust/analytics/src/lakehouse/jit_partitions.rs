@@ -1,6 +1,7 @@
 //! Just-in-time (JIT) partition generation groups a view's source blocks (queried from
-//! the process's `blocks` instance (`ProcessBlocksView`) in `ORDER BY insert_time, block_id` order) into `SourceDataBlocksInMemory`
-//! partitions no larger than `JitPartitionConfig::max_nb_objects`.
+//! the process's `blocks` instance (`ProcessBlocksView`) in `ORDER BY insert_time, block_id`
+//! order) into `SourceDataBlocksInMemory` partitions no larger than
+//! `JitPartitionConfig::max_nb_objects`.
 //!
 //! `JitPartitionConfig::block_order` (see `BlockOrder`) picks between two orderings for the
 //! blocks a partition ends up holding: `InsertTime` (the SQL order, unchanged) for views that

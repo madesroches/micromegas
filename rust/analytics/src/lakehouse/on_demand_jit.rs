@@ -582,7 +582,8 @@ fn default_grace() -> TimeDelta {
 /// `on_demand_sources` are refreshed over the range the units cover before source partitions are
 /// snapshotted. `extract_sources` are the views the extract query scans, whose snapshotted
 /// partitions measure the source bytes of a range against `max_jit_src_bytes`. `scope` bounds the
-/// partitions snapshotted for the probe and extract sessions. `view` is owned because promotion hands it to `create_merged_partition`.
+/// partitions snapshotted for the probe and extract sessions. `view` is owned because promotion
+/// hands it to `create_merged_partition`.
 #[span_fn]
 pub async fn update_on_demand_view(
     lakehouse: Arc<LakehouseContext>,
