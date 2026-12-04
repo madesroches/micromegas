@@ -7,7 +7,7 @@
 //!  - array / kvlist → recursive JSON
 //!
 //! The output is a JSONB-encoded `{key → value}` blob suitable for the
-//! `properties` columns across `log_entries`, `measures`, and `otel_spans`.
+//! `properties` columns across `log_entries`, `measures`, `otel_histograms`, and `otel_spans`.
 
 use base64::Engine;
 use jsonb::{Number as JsonbNumber, Value as JsonbValue};

@@ -18,3 +18,12 @@ pub mod variance;
 
 /// Expand a histogram struct into rows of (bin_center, count)
 pub mod expand;
+
+/// Versioned binary encoding of OTLP histogram data points
+pub mod otel_codec;
+
+/// Merge OTLP histograms (`sum_histograms` over `otel_histograms.histogram`)
+pub mod otel_merge;
+
+/// Decode an OTLP histogram blob into JSONB
+pub mod otel_to_jsonb;

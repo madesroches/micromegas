@@ -9,7 +9,7 @@ The ingestion service exposes the following HTTP ingestion routes. The first thr
 | Route | Payload | Lands in |
 |---|---|---|
 | `POST /ingestion/otlp/v1/logs` | `ExportLogsServiceRequest` | `log_entries` |
-| `POST /ingestion/otlp/v1/metrics` | `ExportMetricsServiceRequest` | `measures` |
+| `POST /ingestion/otlp/v1/metrics` | `ExportMetricsServiceRequest` | `measures` and `otel_histograms` |
 | `POST /ingestion/otlp/v1/traces` | `ExportTraceServiceRequest` | `otel_spans` (per-process JIT view) |
 | `POST /ingestion/otlp/v1/metrics/firehose` | one-or-more length-delimited `ExportMetricsServiceRequest` messages per Firehose record | `measures` (see [CloudWatch Metric Streams](#cloudwatch-metric-streams-kinesis-firehose)) |
 | `POST /ingestion/cloudwatch/v1/logs/firehose` | CloudWatch Logs subscription-filter record per Firehose record (**not OTLP-framed** — see [CloudWatch Logs](#cloudwatch-logs-kinesis-firehose)) | `log_entries` |
@@ -134,7 +134,7 @@ Stream tags reuse the existing micromegas vocabulary:
 | metrics | `"metrics"` | `otlp/v1/metrics` |
 | traces | `"trace"` | `otlp/v1/traces` |
 
-The `streams.format` column (added in data-lake schema v4) tells the analytics layer which decoder to use per block; tags carry signal/purpose. `log_entries` and `measures` materialize blocks from both native and OTel streams uniformly.
+The `streams.format` column (added in data-lake schema v4) tells the analytics layer which decoder to use per block; tags carry signal/purpose. `log_entries` and `measures` materialize blocks from both native and OTel streams uniformly; `otel_histograms` only holds OTel histogram data points.
 
 ## Schema mapping
 
@@ -155,7 +155,7 @@ Scope identity (`name`, `version`, `schema_url`) and scope attributes land on pe
 
 ### Metrics → `measures`
 
-Sum, Gauge, and Summary data points are materialized. Sum/Gauge land as a single row each. Each Summary data point fans out into up to four rows — one per statistic (count, sum, min, max) — distinguished by a suffix on the metric **name** rather than a `properties` tag: `<metric>_count`, `<metric>_sum`, `<metric>_min`, `<metric>_max`. Any other `quantile_values` entry (a configured percentile like p90/p99) is skipped with a debug log, same as Histogram/ExponentialHistogram, which remain skipped entirely — a histogram-aware schema is future work. A Summary point flagged `NO_RECORDED_VALUE` is dropped whole, since `count`/`sum` are non-optional proto scalars and materializing it would inject real `0.0` samples where the series has a gap; an *unflagged* `count = 0` point is a genuine observation and is still materialized.
+Sum, Gauge, and Summary data points are materialized. Sum/Gauge land as a single row each. Each Summary data point fans out into up to four rows — one per statistic (count, sum, min, max) — distinguished by a suffix on the metric **name** rather than a `properties` tag: `<metric>_count`, `<metric>_sum`, `<metric>_min`, `<metric>_max`. Any other `quantile_values` entry (a configured percentile like p90/p99) is skipped with a debug log. Histogram and ExponentialHistogram data points are not in `measures`; they land in [`otel_histograms`](#metrics-histograms-otel_histograms). A Summary point flagged `NO_RECORDED_VALUE` is dropped whole, since `count`/`sum` are non-optional proto scalars and materializing it would inject real `0.0` samples where the series has a gap; an *unflagged* `count = 0` point is a genuine observation and is still materialized.
 
 | OTel field | parquet column |
 |---|---|
@@ -182,6 +182,50 @@ SELECT time, name, value
 FROM measures
 WHERE name LIKE 'amazonaws.com/AWS/EC2/CPUUtilization\_%' ESCAPE '\'
 ```
+
+### Metrics (histograms) → `otel_histograms`
+
+Histogram and ExponentialHistogram data points land in `otel_histograms`, one row per data point. The scalar aggregates (`count`, `sum`, `min`, `max`) are plain columns; the bucket layout is stored in the `histogram` column, which the histogram functions accept directly: `quantile_from_histogram`, `count_from_histogram`, `sum_from_histogram`, `expand_histogram` and `sum_histograms`. `variance_from_histogram` returns `NULL` for it, since OTLP carries no sum of squares. `jsonb_format_json(otel_histogram_to_jsonb(histogram))` shows the stored buckets.
+
+| OTel field | column |
+|---|---|
+| `instrumentation_scope.name` | `target` |
+| `name`, `unit` | `name`, `unit` |
+| `Histogram` / `ExponentialHistogram` | `kind` (`histogram` or `exponential_histogram`) |
+| `time_unix_nano` | `time` |
+| `start_time_unix_nano` | `start_time` (`NULL` when 0) |
+| `aggregation_temporality` (1 = delta, 2 = cumulative) | `aggregation_temporality` |
+| `count`, `sum`, `min`, `max` | `count`, `sum`, `min`, `max` (`sum`, `min` and `max` are `NULL` when the SDK omits them) |
+| `bucket_counts` / `explicit_bounds`, or `scale` / `zero_count` / `zero_threshold` / `positive` / `negative` | `histogram` |
+| data point `attributes` | `properties` |
+
+A data point flagged `NO_RECORDED_VALUE`, with `time_unix_nano = 0`, or with `bucket_counts` that do not match `explicit_bounds` is dropped with a debug log.
+
+**p95 per minute, for a delta series:**
+
+```sql
+SELECT date_bin('1 minute', time) AS minute,
+       quantile_from_histogram(sum_histograms(histogram), 0.95) AS p95
+FROM otel_histograms
+WHERE name = 'http.server.request.duration' AND aggregation_temporality = 1
+GROUP BY minute
+ORDER BY minute
+```
+
+**Cumulative series.** A cumulative point holds the running totals since `start_time`, so adding the points of one series double counts. Merge only the latest point of each series in the window:
+
+```sql
+WITH latest AS (
+  SELECT DISTINCT ON (process_id, properties) histogram
+  FROM otel_histograms
+  WHERE name = 'http.server.request.duration' AND aggregation_temporality = 2
+  ORDER BY process_id, properties, time DESC
+)
+SELECT quantile_from_histogram(sum_histograms(histogram), 0.95) AS p95
+FROM latest
+```
+
+`sum_histograms` merges exponential histograms of different scales by reducing them to the coarsest scale. It returns an error rather than `NULL` when asked to merge explicit histograms with different bucket bounds, or an explicit histogram with an exponential one.
 
 ### Traces → `otel_spans`
 
@@ -693,7 +737,7 @@ distinct log lines never collide.
 - **OTLP/HTTP only.** gRPC OTLP is not implemented; SDKs that default to gRPC need `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
 - **OTLP/JSON: string-encoded 64-bit fields required.** The OTLP/JSON spec mandates `"timeUnixNano"` and similar 64-bit integer fields as quoted strings (e.g. `"1700000000000000000"`). Bare JSON numbers are rejected. Conformant OTel SDKs and EventBridge input transformers produce the string form automatically.
 - **No mTLS / client certs.** Only bearer-token and OIDC auth.
-- **Histograms not yet materialized.** Sum, Gauge, and Summary (count/sum/min/max only) land in `measures`; Histogram and ExponentialHistogram are skipped with a debug log. Configured percentile statistics beyond min/max (e.g. p90/p99 from a CloudWatch `statistics_configuration`) are also skipped with a debug log.
+- **Histogram limits.** Sum, Gauge, and Summary (count/sum/min/max only) land in `measures`; Histogram and ExponentialHistogram land in `otel_histograms`. Exemplars are not stored. Explicit histograms with different bucket bounds cannot be merged with `sum_histograms`. Cumulative series need the latest-point recipe shown above. Configured percentile statistics beyond min/max (e.g. p90/p99 from a CloudWatch `statistics_configuration`) are skipped with a debug log.
 - **`otel_spans` is JIT-only and per-process.** Cross-process trace queries (`WHERE trace_id = X` across all services) need to UNION across each participating process.
 - **No per-tenant rate limiting.** Add at the load balancer if needed.
 
@@ -715,7 +759,7 @@ distinct log lines never collide.
 
 **Trace queries return nothing** — `otel_spans` is a JIT view and only materializes when queried with a specific `process_id`. Use `view_instance('otel_spans', '<process_id>')`, not `FROM otel_spans`. Find the right `process_id` via the `processes` view first.
 
-**`log_entries`/`measures`/`otel_spans` is empty but ingestion returned `200 OK`** — this can mean either the materialization pipeline hasn't caught up yet, or the payload itself doesn't contain what you expect. Tell them apart with [`parse_block`](../query-guide/functions-reference.md#parse_blockblock_id), which decodes a block's raw OTLP payload independently of any view:
+**`log_entries`/`measures`/`otel_histograms`/`otel_spans` is empty but ingestion returned `200 OK`** — this can mean either the materialization pipeline hasn't caught up yet, or the payload itself doesn't contain what you expect. Tell them apart with [`parse_block`](../query-guide/functions-reference.md#parse_blockblock_id), which decodes a block's raw OTLP payload independently of any view:
 
 1. Find the block: `SELECT block_id, "streams.format" FROM blocks WHERE process_id = '<process_id>' AND "streams.format" LIKE 'otlp/%'`.
 2. Run `SELECT type_name, jsonb_format_json(value) FROM parse_block('<block_id>')` on it.

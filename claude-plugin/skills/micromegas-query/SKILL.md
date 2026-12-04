@@ -247,7 +247,7 @@ micromegas-query "SELECT view_set_name, description, columns, sort_order FROM li
 - `view_instance(view_name, id)` — scoped queries for a single process or stream, better performance
 - `process_spans(process_id, types)` — spans of one process, with `stream_id` and `thread_name` columns prepended to the `thread_spans` columns. `types` is `'thread'` (spans of every thread stream), `'async'` (async spans; `stream_id` is empty and `thread_name` is `'async'`) or `'both'` (the two combined, so group or order by `thread_name` to tell lanes apart). Key columns: `name`, `begin`, `end`, `duration` (nanoseconds), `depth` (nesting; thread lanes usually have a synthetic depth-0 root per block chain, named after the thread with `id = -1`, so top-level thread spans are usually depth 1; a top-level span still open at the end of the chain is itself the depth-0 root. Top-level async spans are depth 0), `id`/`parent`, `target`, `properties`. The time range comes from `--begin`/`--end`, not from function arguments. **Extremely dense** — always use tight `--begin`/`--end` and `LIMIT`.
 - `list_partitions()` — list available data partitions with metadata
-- `expand_histogram(h)` — expands a histogram into rows of `(bin_center, count)` for visualization
+- `expand_histogram(h)` — expands a histogram into rows of `(bin_center, count)` for visualization (also accepts an `otel_histograms.histogram` blob)
 - `jsonb_each(jsonb)` — expand JSONB object/array into rows of `(key, value)`. `value` is raw JSONB (Binary) — wrap it with `jsonb_as_string()`/`jsonb_as_f64()`/`jsonb_format_json()` to read it.
 - `jsonb_array_elements(jsonb)` — expand a JSONB array into one row per element, with a single `value` column (raw JSONB, read it like `jsonb_each`'s `value`). Errors on a non-array.
 - **Argument restriction for `jsonb_each` and `jsonb_array_elements`:** the argument must be a literal, an uncorrelated subquery, or an expression with no column reference to a table in the outer `FROM` — `jsonb_each(t.col)` fails to plan. For per-row expansion of a column, use `jsonb_entries`/`jsonb_elements`/`jsonb_path_elements` below with `unnest()` instead.
@@ -279,6 +279,7 @@ micromegas-query "SELECT view_set_name, description, columns, sort_order FROM li
 - `variance_from_histogram(h)` — distribution variance
 - `count_from_histogram(h)` — total number of values
 - `sum_from_histogram(h)` — sum of all values
+- The histogram functions also accept the `histogram` column of `otel_histograms` (OTLP histograms); `variance_from_histogram` is NULL for it. `jsonb_format_json(otel_histogram_to_jsonb(histogram))` shows its buckets
 
 ### HyperLogLog functions (mergeable approximate distinct counts)
 - `make_hll(value)` — aggregate: builds a serialized sketch from strings, integers, floats or binary; NULL when no non-null, non-empty value was seen

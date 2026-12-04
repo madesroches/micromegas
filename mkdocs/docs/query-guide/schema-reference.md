@@ -18,6 +18,7 @@ Micromegas organizes telemetry data into several views that can be queried using
 | [`log_entries`](#log_entries) | Application log messages with levels | Error tracking, debugging, monitoring |
 | [`log_stats`](#log_stats) | Aggregated log statistics by process, level, and target | Log volume analysis, monitoring trends |
 | [`measures`](#measures) | Numeric metrics and performance data | Performance monitoring, alerting |
+| [`otel_histograms`](#otel_histograms) | OpenTelemetry histogram data points from OTLP-ingested metrics | Latency percentiles, OTel SDK interop |
 | [`thread_spans`](#thread_spans) | Synchronous execution spans and timing | Performance profiling, call tracing |
 | [`async_events`](#async_events) | Asynchronous event lifecycle tracking | Async operation monitoring |
 | [`net_spans`](#net_spans) | Network bandwidth spans (Connection / Object / Property / RPC) | Replication bandwidth attribution, bit-axis flame charts |
@@ -321,6 +322,54 @@ WHERE name LIKE '%memory%'
   AND time >= NOW() - INTERVAL '1 hour'
 GROUP BY process_id, unit;
 ```
+
+### `otel_histograms`
+
+One row per OTLP Histogram or ExponentialHistogram data point. Available as a global table and per process through `view_instance('otel_histograms', '<process_id>')`. Native (non-OTLP) metrics are in `measures`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `process_id` | `Dictionary(Int32, Utf8)` | Process identifier |
+| `stream_id` | `Dictionary(Int32, Utf8)` | Stream identifier |
+| `block_id` | `Dictionary(Int32, Utf8)` | Block identifier |
+| `insert_time` | `Timestamp(Nanosecond)` | Block insertion time |
+| `exe` | `Dictionary(Int32, Utf8)` | Executable name |
+| `username` | `Dictionary(Int32, Utf8)` | User who ran the process |
+| `computer` | `Dictionary(Int32, Utf8)` | Computer/hostname |
+| `time` | `Timestamp(Nanosecond)` | Data point timestamp |
+| `start_time` | `Timestamp(Nanosecond)` (nullable) | Start of the aggregation window; `NULL` when the producer did not set it |
+| `target` | `Dictionary(Int32, Utf8)` | Instrumentation scope name |
+| `name` | `Dictionary(Int32, Utf8)` | Metric name |
+| `unit` | `Dictionary(Int32, Utf8)` | Measurement unit |
+| `kind` | `Dictionary(Int32, Utf8)` | `histogram` or `exponential_histogram` |
+| `aggregation_temporality` | `Int32` | 1 = delta, 2 = cumulative |
+| `count` | `UInt64` | Number of recorded values |
+| `sum` | `Float64` (nullable) | Sum of the recorded values |
+| `min` | `Float64` (nullable) | Smallest recorded value |
+| `max` | `Float64` (nullable) | Largest recorded value |
+| `histogram` | `Binary` | Opaque, versioned bucket layout; read it with the [histogram functions](functions-reference.md#histogram-functions) |
+| `properties` | `Dictionary(Int32, Binary)` | Data point attributes (JSONB format) |
+| `process_properties` | `Dictionary(Int32, Binary)` | Process-specific properties (JSONB format) |
+| `audience` | `Dictionary(Int32, Utf8)` | The audience of the block this data point came from; never `NULL` |
+
+**Example Queries:**
+```sql
+-- p50 and p95 of a delta histogram, per minute
+SELECT date_bin('1 minute', time) AS minute,
+       quantile_from_histogram(sum_histograms(histogram), 0.5) AS p50,
+       quantile_from_histogram(sum_histograms(histogram), 0.95) AS p95
+FROM otel_histograms
+WHERE name = 'http.server.request.duration' AND aggregation_temporality = 1
+GROUP BY minute
+ORDER BY minute;
+
+-- Inspect the stored buckets of one data point
+SELECT jsonb_format_json(otel_histogram_to_jsonb(histogram))
+FROM otel_histograms
+LIMIT 1;
+```
+
+See [OTLP ingestion](../otlp/index.md#metrics-histograms-otel_histograms) for cumulative series and merge limits.
 
 ### `thread_spans`
 
@@ -643,13 +692,13 @@ ORDER BY image_count DESC;
 ### Audience
 
 `audience` is a documented, stable column on `processes`, `streams`, `blocks`, `log_entries`,
-`log_stats`, and `measures`. On `processes`, `streams`, and `blocks` it is that row's own write
+`log_stats`, `measures`, and `otel_histograms`. On `processes`, `streams`, and `blocks` it is that row's own write
 audience, written server-side, never derived from any other row (a block's own stamp is never
-borrowed from the `process_id`/`stream_id` it points at). On `log_entries`, `measures`, and
-`log_stats` it is the audience of the block the row came from. Never client-settable, and never
+borrowed from the `process_id`/`stream_id` it points at). On `log_entries`, `measures`,
+`otel_histograms`, and `log_stats` it is the audience of the block the row came from. Never client-settable, and never
 `NULL`.
 
-`Dictionary(Int32, Utf8)` on all six views -- it compares against string literals normally.
+`Dictionary(Int32, Utf8)` on all seven views -- it compares against string literals normally.
 
 It is **not a filter a query needs to apply**: enforcement happens unconditionally underneath
 every query, and a caller only ever sees rows whose audience is within their own read scope. The
@@ -689,7 +738,7 @@ WHERE properties_length(properties) > 0;
 ### Dictionary Compression
 
 String fields in the event tables use dictionary compression (`Dictionary(Int32, Utf8)`)
-for storage efficiency: `log_entries`, `log_stats`, `measures`, `thread_spans`,
+for storage efficiency: `log_entries`, `log_stats`, `measures`, `otel_histograms`, `thread_spans`,
 `async_events`, `net_spans`, `otel_spans`, and `images` (see each table's field reference
 above). The `processes`/`streams` metadata tables store their string columns as plain
 `Utf8`. Dictionary-compressed fields are transparent to SQL — query them as normal strings.

@@ -291,7 +291,7 @@ async fn measure_block_audience_mismatch_rows(
     if count > 0 {
         warn!(
             "block_audience_mismatch_rows: {count} block(s) in the last hour disagree with their \
-             stream's or process's audience -- silently dropped from blocks/log_entries/measures/log_stats \
+             stream's or process's audience -- silently dropped from blocks/log_entries/measures/otel_histograms/log_stats \
              by the audience-mismatch predicate"
         );
     }

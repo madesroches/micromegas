@@ -1079,7 +1079,7 @@ sum_histograms(histogram_column)
 
 - `histogram_column` (Histogram): Column containing histogram values
 
-**Returns:** Combined histogram with summed bins
+**Returns:** Combined histogram with summed bins. For an `otel_histograms.histogram` blob the result is a `Binary` blob of the same kind: explicit histograms must have identical bucket bounds, exponential histograms of different scales are reduced to the coarsest one, and merging an explicit with an exponential histogram, or explicit histograms with different bounds, is an error. `sum` becomes `NULL` if any merged histogram lacks one. The result is `NULL` for empty or all-`NULL` input.
 
 **Example:**
 ```sql
@@ -1101,7 +1101,7 @@ FROM expand_histogram(histogram_subquery)
 
 **Parameters:**
 
-- `histogram` (Histogram struct): A histogram value from `make_histogram()` or a subquery returning one
+- `histogram` (Histogram struct or `otel_histograms.histogram` blob): A histogram value from `make_histogram()` or a subquery returning one. A blob gives one row per bucket, including empty ones, with the arithmetic midpoint as `bin_center` (the geometric midpoint for exponential buckets)
 
 **Returns:**
 
@@ -1142,7 +1142,7 @@ quantile_from_histogram(histogram, quantile)
 
 **Parameters:**
 
-- `histogram` (Histogram): Histogram to analyze
+- `histogram` (Histogram or `otel_histograms.histogram` blob): Histogram to analyze. For a blob the estimate interpolates linearly inside explicit buckets and geometrically inside exponential ones, is clamped to the recorded `min`/`max`, and is `NULL` when the histogram is empty
 
 - `quantile` (`Float64`): Quantile to estimate (0.0 to 1.0)
 
@@ -1172,7 +1172,7 @@ variance_from_histogram(histogram)
 
 - `histogram` (Histogram): Histogram to analyze
 
-**Returns:** `Float64` - Variance of the histogram data
+**Returns:** `Float64` - Variance of the histogram data. Always `NULL` for an `otel_histograms.histogram` blob, since OTLP carries no sum of squares.
 
 **Example:**
 ```sql
@@ -1192,7 +1192,7 @@ count_from_histogram(histogram)
 
 **Parameters:**
 
-- `histogram` (Histogram): Histogram to analyze
+- `histogram` (Histogram or `otel_histograms.histogram` blob): Histogram to analyze
 
 **Returns:** `UInt64` - Total number of values in the histogram
 
@@ -1214,15 +1214,37 @@ sum_from_histogram(histogram)
 
 **Parameters:**
 
-- `histogram` (Histogram): Histogram to analyze
+- `histogram` (Histogram or `otel_histograms.histogram` blob): Histogram to analyze
 
-**Returns:** `Float64` - Sum of all values in the histogram
+**Returns:** `Float64` - Sum of all values in the histogram. `NULL` for an `otel_histograms.histogram` blob whose producer did not report a sum.
 
 **Example:**
 ```sql
 -- Get total duration from histogram
 SELECT sum_from_histogram(duration_histogram) as total_duration
 FROM performance_histograms;
+```
+
+##### `otel_histogram_to_jsonb(histogram)`
+
+Decodes an `otel_histograms.histogram` blob into JSONB, for inspecting the stored bucket layout.
+
+**Syntax:**
+```sql
+otel_histogram_to_jsonb(histogram)
+```
+
+**Parameters:**
+
+- `histogram` (`Binary`): An `otel_histograms.histogram` blob
+
+**Returns:** `Binary` (JSONB) - An object with `kind`, `count`, optional `sum`, `min` and `max`, then `explicit_bounds` and `bucket_counts` for an explicit histogram, or `scale`, `zero_count`, `zero_threshold`, `positive` and `negative` (each with `offset` and `bucket_counts`) for an exponential one. A value that is not an `otel_histograms.histogram` blob is an error.
+
+**Example:**
+```sql
+SELECT jsonb_format_json(otel_histogram_to_jsonb(histogram))
+FROM otel_histograms
+LIMIT 1;
 ```
 
 #### HyperLogLog Functions

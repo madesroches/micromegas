@@ -26,6 +26,23 @@ pub trait BlockProcessor: Send + Sync + Debug {
     ) -> Result<Option<PartitionRowSet>>;
 }
 
+/// Accepts a block format without producing rows or fetching the payload. A view whose source
+/// tag covers formats it has no rows for registers this to avoid the per-block "no block
+/// processor" warning.
+#[derive(Debug)]
+pub struct SkipBlockProcessor {}
+
+#[async_trait]
+impl BlockProcessor for SkipBlockProcessor {
+    async fn process(
+        &self,
+        _blob_storage: Arc<BlobStorage>,
+        _src_block: Arc<PartitionSourceBlock>,
+    ) -> Result<Option<PartitionRowSet>> {
+        Ok(None)
+    }
+}
+
 /// Map from `streams.format` to the processor that handles that wire format.
 /// Views register one entry per format they understand (e.g. log entries register
 /// both `"micromegas-transit"` and `"otlp/v1/logs"`).

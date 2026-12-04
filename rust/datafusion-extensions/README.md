@@ -22,6 +22,9 @@ This crate provides shared user-defined functions that work in both native and `
 - `sum_histograms` (UDAF) - merge histograms
 - `expand_histogram` (UDTF) - histogram to rows of (bin_center, count)
 - `quantile_from_histogram`, `variance_from_histogram`, `count_from_histogram`, `sum_from_histogram` - scalar accessors
+- `otel_histogram_to_jsonb` - decode an OTLP histogram blob into JSONB
+
+The accessors, `expand_histogram` and `sum_histograms` accept either the native histogram struct or the `Binary` blob of an OTLP histogram data point.
 
 ### HyperLogLog
 - `make_hll` (UDAF) - build a serialized HyperLogLog sketch from a column of values

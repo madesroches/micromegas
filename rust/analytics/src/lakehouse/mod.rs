@@ -84,7 +84,7 @@ pub mod migration;
 pub mod net_spans_view;
 /// Query-driven materialization of on-demand SQL views
 pub mod on_demand_jit;
-/// OTLP reader path: attribute helpers, block processors, and the otel_spans view.
+/// OTLP reader path: attribute helpers, block processors, and the otel_spans and otel_histograms views.
 pub mod otel;
 /// The row-level filter: injects an audience predicate into every
 /// `MaterializedView` scan based on the caller's `ReadScope`.

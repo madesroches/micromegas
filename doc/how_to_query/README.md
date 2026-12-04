@@ -438,7 +438,8 @@ FROM log_entries
 ```
 
 #### Histograms
-Statistical distributions stored as structured data for performance metrics:
+Statistical distributions stored as structured data for performance metrics. The `histogram` column of `otel_histograms` holds an OTLP histogram data point as an opaque `Binary` blob instead; the histogram functions below accept both forms.
+
 ```sql
 -- Histogram structure (implementation-specific)
 Struct<
@@ -589,6 +590,8 @@ Calculates quantiles from histogram data.
 quantile_from_histogram(histogram, quantile)
 ```
 
+`histogram` can also be an `otel_histograms.histogram` blob.
+
 **Arguments:**
 - `histogram`: `Struct` - Histogram data structure
 - `quantile`: `Float64` - Quantile value between 0.0 and 1.0
@@ -674,9 +677,9 @@ sum_histograms(histogram_column)
 ```
 
 **Arguments:**
-- `histogram_column`: `Struct` - Column containing histogram data structures
+- `histogram_column`: `Struct` or `Binary` - Column containing histogram data structures, or `otel_histograms.histogram` blobs
 
-**Returns:** `Struct` - Combined histogram data structure
+**Returns:** `Struct` - Combined histogram data structure (`Binary` for blob input)
 
 **Example:**
 ```sql
