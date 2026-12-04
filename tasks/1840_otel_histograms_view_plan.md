@@ -106,9 +106,10 @@ inputs and `sum_histograms` outputs must be self-contained.
 
 **`bucket_list()`** converts both kinds to one ascending representation shared by quantile and
 expand:
-- Explicit: bucket *i* is `(bounds[i-1], bounds[i]]`. The first bucket's lower edge is `min`
-  when present, else `bounds[0]`. The last bucket's upper edge is `max` when present, else
-  `bounds[n-1]`. With no bounds at all, it is a single bucket `[min, max]`, falling back to
+- Explicit: bucket *i* is `(bounds[i-1], bounds[i]]`. The first bucket's lower edge is
+  `min(min, bounds[0])` when `min` is present, else `bounds[0]`. The last bucket's upper edge is
+  `max(max, bounds[n-1])` when `max` is present, else `bounds[n-1]`, so an empty outer bucket
+  never yields lower > upper. With no bounds at all, it is a single bucket `[min, max]`, falling back to
   `[sum/count, sum/count]` and then to `[0, 0]`.
 - Exponential: `base = 2^(2^-scale)`. Positive index *i* covers `(base^i, base^(i+1)]` and
   negative index *i* covers `[-base^(i+1), -base^i)`. Emit the negatives (most negative first),
@@ -143,8 +144,9 @@ argument's `DataType` once per batch:
 - `Binary` / `BinaryView` go to the OTel path, which decodes each non-null row with
   `OtelHistogram::decode`
 
-A shared helper, `histogram/otel_input.rs::for_each_otel_histogram(array, |Option<OtelHistogram>|)`,
-does the downcast for both binary flavors. Return types are unchanged (`UInt64` / `Float64`).
+A `BinaryViewArray` arm is added to the existing `create_binary_accessor` in
+`binary_column_accessor.rs` (which already handles Binary and Dictionary(Int32, Binary)); the
+OTel paths decode each row through it. Return types are unchanged (`UInt64` / `Float64`).
 Names, the native signatures and native results are unchanged, so existing queries keep working.
 
 `expand_histogram` gets Binary/BinaryView handling in three places, keeping the struct paths: the
@@ -171,8 +173,9 @@ input, `state_fields` is one `Binary` field, and `accumulator()` builds a new
   - Zero threshold = the larger of the two. Fold into `zero_count` every bucket whose upper
     magnitude is ≤ that threshold.
   - Add the buckets, each side's positive and negative ranges separately.
-  - If the merged index span of either range exceeds `MAX_EXP_BUCKETS = 160` (the OTel SDK
-    default max size), keep decrementing the scale until it fits. This keeps a merge across
+  - If the merged index span of either range exceeds `max(MAX_EXP_BUCKETS = 160, widest input
+    span)` (160 is the OTel SDK default max size), keep decrementing the scale until it fits, so
+    a merge never downscales below its inputs' own resolution. This keeps a merge across
     wildly different ranges from allocating millions of buckets, the same way SDKs bound them.
 - **explicit + exponential**: return an execution error (`cannot merge explicit and exponential
   histograms`).
@@ -211,7 +214,7 @@ ownership rewrite's column-filter branch applies with no code change.
 - `properties` = `attrs_to_jsonb(&dp.attributes, &[])`. `aggregation_temporality` comes from the
   metric (`Histogram.aggregation_temporality` / `ExponentialHistogram.aggregation_temporality`).
 - Exemplars are not stored (see Decisions).
-- Each point is converted to an `OtelHistogram` (`From` helpers in the processor module) and
+- Each point is converted to an `OtelHistogram` (plain functions in the processor module, `otel_histogram_from_point(&HistogramDataPoint)` and `otel_histogram_from_exp_point(&ExponentialHistogramDataPoint)`; `From` impls would break the orphan rule) and
   encoded into the `histogram` column.
 - A `HistogramsRowBuilder` mirrors `MeasuresRowBuilder` (per-block constants, time bounds,
   `finish()` → `PartitionRowSet`). It is a separate struct, not a generalized one: the column
@@ -257,7 +260,7 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
 **Phase A — codec and UDFs (`rust/datafusion-extensions`)**
 1. Add `src/histogram/otel_codec.rs`: `OtelHistogram`, `OtelBuckets`, `ExpBuckets`, `Bucket`,
    LEB128 helpers, `encode`/`decode`/`kind`/`bucket_list`. Export it from `histogram/mod.rs`.
-2. Add `src/histogram/otel_input.rs`: the Binary/BinaryView row iterator.
+2. Add a `BinaryViewArray` arm to `create_binary_accessor` in `src/binary_column_accessor.rs`.
 3. Add the OTel quantile estimator in `quantile.rs`. Convert `quantile_from_histogram` to a
    `ScalarUDFImpl` with the one_of signature.
 4. Convert `count_from_histogram`, `sum_from_histogram` (`accessors.rs`) and
@@ -281,6 +284,9 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
 12. Add `otel_histograms` to the Branch table in the `ownership_rewrite.rs` module doc, in the
     column-filter row, and to the other lists of column-filter view sets in that file (the list
     near the top, the doc comment near :231, and the inline comment near :369-371).
+    Also add `otel_histograms` to: the "six view sets carrying a physical `audience` column"
+    comment in `audience_guard.rs:6` (becomes seven); the view_instance view-set list in
+    `metadata.rs:273`; the join lists in `view_descriptions/processes.md:4` and `blocks.md:5`.
 
 **Phase C — docs**
 13. Update the docs (see Documentation).
@@ -289,7 +295,6 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
 
 New:
 - `rust/datafusion-extensions/src/histogram/otel_codec.rs`
-- `rust/datafusion-extensions/src/histogram/otel_input.rs`
 - `rust/datafusion-extensions/src/histogram/otel_merge.rs`
 - `rust/datafusion-extensions/src/histogram/otel_to_jsonb.rs`
 - `rust/datafusion-extensions/tests/otel_histogram_tests.rs`
@@ -302,7 +307,14 @@ New:
 Modified:
 - `rust/datafusion-extensions/src/histogram/{mod,accessors,quantile,variance,sum_histograms_udaf,expand}.rs`
 - `rust/datafusion-extensions/src/lib.rs`
-- `rust/analytics/src/lakehouse/{block_partition_spec,view_factory,ownership_rewrite}.rs`
+- `rust/datafusion-extensions/src/binary_column_accessor.rs`
+- `rust/analytics/src/lakehouse/{block_partition_spec,view_factory,ownership_rewrite,audience_guard}.rs`
+- `rust/analytics/src/metadata.rs`
+- `rust/analytics/src/lakehouse/view_descriptions/{processes,blocks}.md`
+- `mkdocs/docs/when-to-use/agent-observability.md`
+- `mkdocs/docs/query-guide/index.md`
+- `mkdocs/docs/admin/authorization.md`
+- `doc/how_to_query/README.md`
 - `rust/analytics/src/lakehouse/otel/{mod,metrics_block_processor}.rs`
 - `mkdocs/docs/otlp/index.md`
 - `mkdocs/docs/query-guide/schema-reference.md`
@@ -318,9 +330,7 @@ Modified:
   wasm32 and has no protobuf dependency. Option 1 would pull `opentelemetry-proto` (and through
   it `opentelemetry` / `opentelemetry_sdk`) into that crate. The custom format costs about 100
   lines of codec. It is smaller (varint counts), in line with #1528's direction, and versioned
-  by its header from day one. Exemplars are what we give up; see Decisions.
-- **One view for both kinds, Binary layout column**: as argued in the issue (no double decode,
-  series continuity across an aggregation change, one UDF input type).
+  by its header from day one.
 - **`SkipBlockProcessor` vs. a format filter in `fetch_partition_source_data`**: the filter would
   also skip reading native block metadata, but it changes a function shared by every block
   view, and the JIT path (`generate_process_jit_partitions`) as well. The no-op processor is
@@ -338,7 +348,6 @@ Modified:
 - `variance_from_histogram` returns NULL for OTel blobs rather than a bucket-midpoint estimate.
 - The inspection UDF is OTel-only (`otel_histogram_to_jsonb`). The optional lossy converter to
   the native struct is not built.
-- Cumulative temporality is handled by documentation, not a UDF (Design §6).
 
 ## Documentation
 
@@ -358,8 +367,16 @@ Modified:
   Overview table.
 - `rust/datafusion-extensions/README.md`: add `otel_histogram_to_jsonb` to the histogram function
   list and note the blob input.
+- `mkdocs/docs/when-to-use/agent-observability.md:23`: replace "OTLP histograms are not
+  materialized" with a statement that they land in `otel_histograms`.
+- `mkdocs/docs/query-guide/index.md:44-52`: add an `otel_histograms` row to the view-list table.
+- `mkdocs/docs/admin/authorization.md:192-195`: add `otel_histograms` to the audience-column view
+  sets.
+- `doc/how_to_query/README.md:582-640` and `:440-450`: note that the histogram functions also
+  accept the `otel_histograms.histogram` blob, not only the native struct.
 - `rust/public/src/servers/mcp/skills/micromegas-query/SKILL.md`: update the histogram functions
-  list, then sync `claude-plugin/skills/micromegas-query/SKILL.md` with
+  list, add `otel_histograms` to the sizing-views list (:403) and the tag-to-view map (:409), then
+  sync `claude-plugin/skills/micromegas-query/SKILL.md` with
   `build/sync_claude_plugin_skills.py`.
 - `mkdocs/docs/query-guide/functions-reference.md`: note under each histogram function that it
   accepts the `otel_histograms.histogram` column too, with its OTel-specific behavior
@@ -381,14 +398,16 @@ via `every_default_view_set_has_a_description` (`rust/analytics/tests/catalog_te
   (negative scale, negative buckets, zero bucket) histograms. `decode` rejects an HLL sketch
   (build one with `make_hll` in a SessionContext), bad magic, an unknown version, truncation,
   trailing bytes, and a counts/bounds length mismatch.
-- `bucket_list`: explicit outer edges with and without min/max; exponential bucket boundaries at
+- `bucket_list`: explicit outer edges with and without min/max, including an empty first/last
+  bucket with min/max inside the bounds (e.g. bounds [0,5,10], min=7); exponential bucket boundaries at
   scale 0 and scale 2.
 - Quantile: explicit uniform data gives the expected interpolated p50/p90; outer buckets use
   min/max; the result is clamped to [min, max]. Exponential quantile falls in the right bucket
   and is log-interpolated. `count == 0` gives NULL.
 - Merge: explicit with identical bounds adds; different bounds error; explicit + exponential
   errors. Exponential across scales gives the same result as manually downscaling then adding.
-  Differing zero thresholds fold buckets. The span cap triggers extra downscaling. A NULL sum
+  Differing zero thresholds fold buckets. The span cap triggers extra downscaling, and `merge(a, a)` keeps the scale of an input wider
+  than 160 buckets. A NULL sum
   propagates.
 - SQL-level, through a `SessionContext` with `register_extension_udfs` and literal blobs in a
   `VALUES` table (Binary, plus `arrow_cast(..., 'BinaryView')`):
