@@ -1,7 +1,7 @@
 # Dependabot Alerts Batch (Dec 2026) Plan
 
 ## Overview
-Clear the 21 open Dependabot alerts (alert 730 to alert 750). All are npm lockfile entries for five packages (`cross-spawn`, `dompurify`, `websocket-driver`, `ws`, `terser`) across five JavaScript projects. Every patched version already satisfies the range its parent declares, except `websocket-driver`, whose root `resolutions` pin blocks 0.8.x. The fix is a lockfile refresh plus one root `resolutions` bump; no source change.
+Clear the 21 open Dependabot alerts (alert 730 to alert 750). All are npm lockfile entries for five packages (`cross-spawn`, `dompurify`, `websocket-driver`, `ws`, `terser`) across five JavaScript projects. Patched versions already satisfy the declared ranges only for `cross-spawn` and `terser`; `dompurify`, `ws` and `websocket-driver` need their `resolutions` / `overrides` floors raised. The fix is a lockfile refresh plus those floor bumps; no source change.
 
 ## Current State (alerts as of 2026-12-04)
 
@@ -20,7 +20,7 @@ Affected lockfiles:
 - `analytics-web-app/yarn.lock`: `cross-spawn`, `ws`
 - `welcome/yarn.lock`: `cross-spawn`
 - `doc/intro-micromegas/yarn.lock`: `dompurify`
-- `doc/high-frequency-observability/package-lock.json` (npm, not yarn): `dompurify`, a direct dependency `^3.4.17` (also pulled by `mermaid`)
+- `doc/high-frequency-observability/package-lock.json` (npm, not yarn): `dompurify`, not a direct dependency; it comes via `mermaid` and is constrained by the npm `overrides` entry `^3.4.17`
 
 `doc/notebooks` and `doc/unified-observability-for-games` have no affected packages.
 
@@ -33,23 +33,28 @@ Precedent: `tasks/completed/dependabot_alerts_batch_apr_2026_plan.md`, and commi
 The packages are resolved by yarn berry (lockfile `__metadata.version: 9`) and npm, and the existing locked versions are simply older than the newest in-range release. Re-resolve only the affected packages so the diff stays minimal:
 
 - Yarn projects: `yarn up -R <pkg>` (recursive upgrade within the declared ranges). Run in the root, `analytics-web-app`, `welcome` and `doc/intro-micromegas`, naming only the packages each lockfile contains.
-- `doc/high-frequency-observability`: `npm update dompurify` (lockfile only, direct dependency range `^3.4.17` already allows 3.5.x).
+- `doc/high-frequency-observability`: bump the `dompurify` `overrides` entry to `^3.5.0` in `package.json` (the `^3.4.17` floor sits inside the vulnerable range), then `npm update dompurify`.
+
+Floor bumps (project precedent, e.g. commit 9ea304051 for minimatch): `dompurify` to `^3.5.0` in root and `doc/intro-micromegas` `resolutions`; `ws` to `^8.23.0` in root and `analytics-web-app` `resolutions`. Do each before the respective `yarn up -R`.
 
 `websocket-driver` is the only 0.x minor jump (0.7 to 0.8), and the root `package.json` `resolutions` entry `"websocket-driver": "^0.7.5"` blocks it, so `yarn up -R websocket-driver` cannot reach the fix. Bump that entry to `"websocket-driver": "^0.8.2"` before the root `yarn up -R`.
 
 ## Implementation Steps
 1. Work on `dependabot-alerts-dec-2026` (branched from the plan's branch).
-2. Root: bump the `websocket-driver` resolution in `package.json` to `^0.8.2`, then run `yarn up -R cross-spawn dompurify websocket-driver ws terser`.
-3. `analytics-web-app`: `yarn up -R cross-spawn ws`.
+2. Root: bump the `resolutions` in `package.json` (`websocket-driver` to `^0.8.2`, `dompurify` to `^3.5.0`, `ws` to `^8.23.0`), then run `yarn up -R cross-spawn dompurify websocket-driver ws terser`.
+3. `analytics-web-app`: bump the `ws` resolution to `^8.23.0` in `package.json`, then `yarn up -R cross-spawn ws`.
 4. `welcome`: `yarn up -R cross-spawn`.
-5. `doc/intro-micromegas`: `yarn up -R dompurify`.
-6. `doc/high-frequency-observability`: `npm update dompurify`.
-7. Confirm with `git diff --stat` that only lockfiles and the root `package.json` resolution changed, and grep each lockfile for the packages to confirm the versions in the table above or later (including no leftover second entry at an old version).
-8. Add a `CHANGELOG.md` entry under Unreleased, in the style of the tar / minimatch entry: `**Security:** Bump ... in the JavaScript lockfiles ..., clearing the open Dependabot alerts for them. No SQL changes.` Mention the root `websocket-driver` resolution bump (`^0.7.5` to `^0.8.2`).
+5. `doc/intro-micromegas`: bump the `dompurify` resolution to `^3.5.0` in `package.json`, then `yarn up -R dompurify`.
+6. `doc/high-frequency-observability`: bump the `dompurify` `overrides` entry to `^3.5.0` in `package.json`, then `npm update dompurify`.
+7. Confirm with `git diff --stat` that only lockfiles and the `package.json` floor bumps (root, `analytics-web-app`, `doc/intro-micromegas`, `doc/high-frequency-observability`) changed, and grep each lockfile for the packages to confirm the versions in the table above or later (including no leftover second entry at an old version).
+8. Add a `CHANGELOG.md` entry under Unreleased, in the style of the tar / minimatch entry: `**Security:** Bump ... in the JavaScript lockfiles ..., clearing the open Dependabot alerts for them. No SQL changes.` Mention the floor bumps: `websocket-driver` `^0.7.5` to `^0.8.2`, `dompurify` to `^3.5.0`, `ws` to `^8.23.0`.
 9. Commit locally; push or open a PR only on explicit instruction.
 
 ## Files to Modify
-- `package.json` (root `websocket-driver` resolution)
+- `package.json` (root `websocket-driver`, `dompurify` and `ws` resolutions)
+- `analytics-web-app/package.json` (`ws` resolution)
+- `doc/intro-micromegas/package.json` (`dompurify` resolution)
+- `doc/high-frequency-observability/package.json` (`dompurify` override)
 - `yarn.lock`
 - `analytics-web-app/yarn.lock`
 - `welcome/yarn.lock`
