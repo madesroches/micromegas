@@ -6,6 +6,7 @@ This file documents the historical progress of the Micromegas project. For curre
 
 * **Security:** Bump `tar` to 8.1.1, `minimatch` to 11.0.10, `glob` to 14.0.7 and `react-router` to 8.5.3 in the JavaScript lockfiles (root, `analytics-web-app`, `welcome` and the `doc/*` projects), clearing the open Dependabot alerts for them. The `react-router` patch is regenerated for the new version. `tar` 8 needs Node 22 or later. No SQL changes.
 * **Claude Code Plugin:** The repository is now a Claude Code plugin marketplace (#1833): `/plugin marketplace add madesroches/micromegas` followed by `/plugin install micromegas@micromegas` installs the plugin, and the plugin version is bumped to 0.2.0 so installed copies see an update. The `micromegas-query` skill now covers the commonly used table functions in full (`process_spans` types, columns and time range, `jsonb_array_elements`) and points to the functions references for the niche and admin ones. No SQL changes.
+* **Lakehouse:** `CREATE MATERIALIZED VIEW` now accepts an `audience` or `process_id` column of type `Utf8View` (#1836). DataFusion maps `VARCHAR` to `Utf8View`, so `CAST(process_id AS VARCHAR)` was always rejected with `must be Utf8 or Dictionary(_, Utf8), got Utf8View`. The row-level audience filter already casts these columns to `Utf8`, so no read-path change is needed. The `process_id` type error now suggests a projection, as the `audience` error already did. `micromegas-views plan` still does not run the server-side validation. No SQL changes.
 
 ## v0.34.0 - 2026-11-26
 

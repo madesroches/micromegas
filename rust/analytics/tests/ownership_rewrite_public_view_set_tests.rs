@@ -143,6 +143,7 @@ impl View for NoBranchView {
 /// A minimal view carrying a `process_id` column but no `audience` column of its own -- stands
 /// in for `net_spans`/`otel_spans`/`images` (those three still take the semi-join branch, since
 /// they haven't gained the physical column). Otherwise identical in spirit to [`NoBranchView`].
+/// Also built with other single-column schemas to exercise the column-type-dependent branches.
 #[derive(Debug)]
 struct ProcessIdOnlyView {
     view_set_name: Arc<String>,
@@ -152,14 +153,17 @@ struct ProcessIdOnlyView {
 
 impl ProcessIdOnlyView {
     fn new() -> Self {
+        Self::with_schema(
+            "test_process_id_only",
+            Schema::new(vec![Field::new("process_id", DataType::Utf8, false)]),
+        )
+    }
+
+    fn with_schema(view_set_name: &str, schema: Schema) -> Self {
         Self {
-            view_set_name: Arc::new("test_process_id_only".to_string()),
+            view_set_name: Arc::new(view_set_name.to_string()),
             view_instance_id: Arc::new("global".to_string()),
-            schema: Arc::new(Schema::new(vec![Field::new(
-                "process_id",
-                DataType::Utf8,
-                false,
-            )])),
+            schema: Arc::new(schema),
         }
     }
 }
@@ -241,12 +245,17 @@ async fn make_test_view_factory(lakehouse: &LakehouseContext) -> Arc<ViewFactory
     );
     let no_branch_view: Arc<dyn View> = Arc::new(NoBranchView::new());
     let process_id_only_view: Arc<dyn View> = Arc::new(ProcessIdOnlyView::new());
+    let utf8view_audience_view: Arc<dyn View> = Arc::new(ProcessIdOnlyView::with_schema(
+        "test_utf8view_audience",
+        Schema::new(vec![Field::new("audience", DataType::Utf8View, false)]),
+    ));
     let mut factory = ViewFactory::new(vec![
         processes_view,
         streams_view,
         blocks_view.clone(),
         no_branch_view,
         process_id_only_view,
+        utf8view_audience_view,
     ]);
     // `AsyncEventsViewMaker`/`ThreadSpansViewMaker` only consult the `ViewFactory` they're given
     // from `jit_update` (materialization -- never reached by these plan-shape-only tests, which
@@ -354,6 +363,25 @@ async fn non_public_process_id_only_view_plans_with_an_injected_semi_join() {
         "a process_id-only view (no `audience` column) must plan with \
          `DecorrelatePredicateSubquery` turning the injected `IN (subquery)` into a `LeftSemi \
          Join` on the outer scan's own qualified, cast `process_id` column, got:\n{plan_text}"
+    );
+}
+
+#[tokio::test]
+async fn utf8view_audience_view_plans_with_a_cast_column_filter_no_join() {
+    let plan = optimized_plan(
+        scope(&["user:a"]),
+        IsolationConfig::default(),
+        "SELECT * FROM test_utf8view_audience",
+    )
+    .await
+    .expect("a Utf8View audience view must plan");
+    let plan_text = format!("{plan}");
+    assert!(
+        plan_text.contains("Filter")
+            && plan_text.contains("test_utf8view_audience.audience = Utf8View(\"user:a\")")
+            && !plan_text.contains("LeftSemi Join"),
+        "a Utf8View audience column must plan with a column Filter and no join (the optimizer \
+         folds the injected cast into a native Utf8View comparison), got:\n{plan_text}"
     );
 }
 
