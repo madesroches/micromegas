@@ -129,9 +129,9 @@ expand:
 `otel_histogram_to_jsonb(h) -> Binary` (new, JSONB) returns the decoded histogram for
 debugging: `{kind, count, sum?, min?, max?, explicit_bounds, bucket_counts}` or `{kind, count,
 sum?, min?, max?, scale, zero_count, zero_threshold, positive:{offset, bucket_counts},
-negative:{offset, bucket_counts}}`. Use it with `jsonb_format_json` to read it. It is built by
-writing JSON text and converting with `jsonb::parse_value(...).to_vec()`, the same path the
-existing `jsonb_parse` UDF uses.
+negative:{offset, bucket_counts}}`. Use it with `jsonb_format_json` to read it. It builds a
+`jsonb::Value::Object` directly and serializes it with `write_to_vec`, following
+`arrow_properties.rs`, so NaN/±Inf values survive.
 
 ### 3. Widened UDF signatures
 
@@ -147,8 +147,10 @@ A shared helper, `histogram/otel_input.rs::for_each_otel_histogram(array, |Optio
 does the downcast for both binary flavors. Return types are unchanged (`UInt64` / `Float64`).
 Names, the native signatures and native results are unchanged, so existing queries keep working.
 
-`expand_histogram` already evaluates its argument to a single `ScalarValue`. It adds a branch for
-`ScalarValue::Binary` / `BinaryView`, keeping the existing struct branch.
+`expand_histogram` gets Binary/BinaryView handling in three places, keeping the struct paths: the
+literal (`scalar_to_batch`) branch, the subquery/array path (downcast to a Binary/BinaryView
+array alongside the `StructArray` downcast), and `from_scalar`. This covers
+`expand_histogram((SELECT histogram FROM otel_histograms ...))`.
 
 ### 4. `sum_histograms` over blobs
 
@@ -263,7 +265,8 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
    so `lib.rs` registration is unchanged.
 5. Add `src/histogram/otel_merge.rs` (`merge`, `OtelHistogramAccumulator`). Convert
    `sum_histograms_udaf.rs` to an `AggregateUDFImpl` whose return type follows its input.
-6. Extend `expand.rs` with the binary branch.
+6. Extend `expand.rs` with Binary/BinaryView handling in the scalar branch, the subquery/array
+   path, and `from_scalar`.
 7. Add `src/histogram/otel_to_jsonb.rs` with `make_otel_histogram_to_jsonb_udf()`. Register it
    in `lib.rs`.
 
@@ -276,7 +279,8 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
     `lakehouse/view_descriptions/otel_histograms.md`.
 11. Update the debug messages and module doc in `otel/metrics_block_processor.rs`.
 12. Add `otel_histograms` to the Branch table in the `ownership_rewrite.rs` module doc, in the
-    column-filter row.
+    column-filter row, and to the other lists of column-filter view sets in that file (the list
+    near the top, the doc comment near :231, and the inline comment near :369-371).
 
 **Phase C — docs**
 13. Update the docs (see Documentation).
@@ -303,6 +307,9 @@ Modified:
 - `mkdocs/docs/otlp/index.md`
 - `mkdocs/docs/query-guide/schema-reference.md`
 - `mkdocs/docs/query-guide/functions-reference.md`
+- `rust/datafusion-extensions/README.md`
+- `rust/public/src/servers/mcp/skills/micromegas-query/SKILL.md`
+- `claude-plugin/skills/micromegas-query/SKILL.md` (synced via `build/sync_claude_plugin_skills.py`)
 
 ## Trade-offs
 
@@ -345,6 +352,15 @@ Modified:
     cumulative series need the latest-point recipe
 - `mkdocs/docs/query-guide/schema-reference.md`: add an `otel_histograms` section with the
   column table.
+- `mkdocs/docs/otlp/index.md`: also update the route table row so metrics feeds `measures` and
+  `otel_histograms`.
+- `mkdocs/docs/query-guide/schema-reference.md`: also add an `otel_histograms` row to the Views
+  Overview table.
+- `rust/datafusion-extensions/README.md`: add `otel_histogram_to_jsonb` to the histogram function
+  list and note the blob input.
+- `rust/public/src/servers/mcp/skills/micromegas-query/SKILL.md`: update the histogram functions
+  list, then sync `claude-plugin/skills/micromegas-query/SKILL.md` with
+  `build/sync_claude_plugin_skills.py`.
 - `mkdocs/docs/query-guide/functions-reference.md`: note under each histogram function that it
   accepts the `otel_histograms.histogram` column too, with its OTel-specific behavior
   (NULL sum/variance, merge rules), and document `otel_histogram_to_jsonb`.
@@ -354,6 +370,11 @@ Modified:
 ## Testing Strategy
 
 All no-DB unit tests, under each crate's `tests/` folder.
+
+Existing tests already cover two registration properties: the audience filter, via
+`real_view_factory_covers_every_registered_view_set`
+(`rust/analytics/tests/ownership_rewrite_public_view_set_tests.rs`), and the view description,
+via `every_default_view_set_has_a_description` (`rust/analytics/tests/catalog_tests.rs`).
 
 `rust/datafusion-extensions/tests/otel_histogram_tests.rs`:
 - Codec: round-trip for explicit (with and without sum/min/max, empty bounds) and exponential
@@ -373,7 +394,8 @@ All no-DB unit tests, under each crate's `tests/` folder.
   `VALUES` table (Binary, plus `arrow_cast(..., 'BinaryView')`):
   - `count_`/`sum_`/`variance_`/`quantile_from_histogram` return the expected values
   - `sum_histograms` returns a `Binary` that decodes to the merge
-  - `expand_histogram` rows
+  - `expand_histogram` rows, for both a literal blob and the subquery form
+    `expand_histogram((SELECT histogram FROM ...))`
   - `otel_histogram_to_jsonb` output
   - existing native-struct queries still plan and return the same results (the existing
     histogram tests already cover this and must pass unchanged)
@@ -389,18 +411,14 @@ All no-DB unit tests, under each crate's `tests/` folder.
 
 ## Manual Verification
 
-End-to-end wiring (daemon materialization of the new global view, view registration,
-`list_view_sets()`, the audience filter). Breakage there shows up immediately on the first
-query, so a live-DB test isn't warranted.
+End-to-end wiring: daemon materialization of the new global view.
 
 1. `python3 local_test_env/ai_scripts/start_services.py`.
 2. Send a histogram through OTLP. For example, run any OTel SDK app exporting to
-   `http://127.0.0.1:9000`, or POST a protobuf `ExportMetricsServiceRequest` holding one
-   Histogram and one ExponentialHistogram to the ingestion server's OTLP metrics route.
+   `http://127.0.0.1:9000/ingestion/otlp`, or POST a protobuf `ExportMetricsServiceRequest`
+   holding one Histogram and one ExponentialHistogram to `/ingestion/otlp/v1/metrics`.
 3. `micromegas-query "SELECT kind, name, count, sum, quantile_from_histogram(histogram, 0.5) FROM otel_histograms" --begin 1h`
    should return one row per point. (Wait for the daemon's minute task, or use
    `view_instance('otel_histograms', '<process_id>')` for JIT.)
 4. `micromegas-query "SELECT jsonb_format_json(otel_histogram_to_jsonb(histogram)) FROM otel_histograms LIMIT 1" --begin 1h`
    should show the bucket layout.
-5. `micromegas-query "SELECT * FROM list_view_sets() WHERE view_set_name = 'otel_histograms'"`
-   should show the description.
