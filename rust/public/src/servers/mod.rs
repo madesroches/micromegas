@@ -44,6 +44,9 @@ pub mod maintenance;
 /// periodic self-observability collector for the metadata Postgres's pg_stat_* views
 pub mod pg_stats;
 
+/// `deployment_notes()` table function serving the `deployment_notes` setting
+pub mod deployment_notes_table_function;
+
 /// minimal FlightSQL protocol implementation
 pub mod flight_sql_service_impl;
 

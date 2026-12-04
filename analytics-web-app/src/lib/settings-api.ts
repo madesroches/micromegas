@@ -5,11 +5,12 @@
  */
 import { authenticatedFetch, getApiBase } from './api'
 
-export type SettingKind = 'bool' | 'count' | 'name_list' | 'days' | 'tag_horizons' | 'datafusion_config'
+export type SettingKind = 'bool' | 'count' | 'name_list' | 'days' | 'tag_horizons' | 'datafusion_config' | 'markdown'
 
 export type SettingValue =
   | boolean
   | number
+  | string
   | string[]
   | Record<string, number | 'forever'>
   | Record<string, string | number | boolean>

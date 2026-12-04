@@ -28,6 +28,7 @@ pub const RETENTION_DAYS: &str = "retention_days";
 pub const RETENTION_BY_STREAM_TAG: &str = "retention_by_stream_tag";
 pub const DATAFUSION_CONFIG_QUERY: &str = "datafusion_config_query";
 pub const DATAFUSION_CONFIG_MAINTENANCE: &str = "datafusion_config_maintenance";
+pub const DEPLOYMENT_NOTES: &str = "deployment_notes";
 pub const SELF_SERVICE_MINT: &str = "self_service_mint";
 pub const SELF_SERVICE_MAX_CLAIMS_PER_CALLER: &str = "self_service_max_claims_per_caller";
 pub const SELF_SERVICE_MAX_KEYS_PER_CALLER: &str = "self_service_max_keys_per_caller";
@@ -52,6 +53,8 @@ pub enum SettingKind {
     TagHorizons,
     /// JSON object mapping a DataFusion config key to a string, number or boolean value.
     DataFusionConfig,
+    /// JSON string holding a markdown document.
+    Markdown,
 }
 
 impl SettingKind {
@@ -63,6 +66,7 @@ impl SettingKind {
             SettingKind::Days => "days",
             SettingKind::TagHorizons => "tag_horizons",
             SettingKind::DataFusionConfig => "datafusion_config",
+            SettingKind::Markdown => "markdown",
         }
     }
 }
@@ -143,6 +147,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         default: "50",
         description: "Maximum number of audience grants one non-admin caller may have created, excluding their own user:<email> rows.",
     },
+    SettingSpec {
+        key: DEPLOYMENT_NOTES,
+        env_var: None,
+        kind: SettingKind::Markdown,
+        default: "\"\"",
+        description: "Markdown notes about this deployment for everyone querying it (environment conventions, preferred views, row counts, stricter time windows). Served by deployment_notes() and read by the micromegas-query skill.",
+    },
 ];
 
 /// Looks a key up in [`SETTINGS`].
@@ -180,6 +191,11 @@ impl SettingSpec {
             SettingKind::DataFusionConfig => {
                 DataFusionConfigOverrides::parse_strict(value)
                     .with_context(|| format!("{}: invalid DataFusion config", self.key))?;
+            }
+            SettingKind::Markdown => {
+                if !value.is_string() {
+                    bail!("{}: expected a JSON string", self.key);
+                }
             }
         }
         Ok(())
@@ -282,6 +298,7 @@ pub struct DbOverrides {
     pub retention_by_stream_tag: Option<BTreeMap<String, RetentionHorizon>>,
     pub datafusion_config_query: Option<Arc<DataFusionConfigOverrides>>,
     pub datafusion_config_maintenance: Option<Arc<DataFusionConfigOverrides>>,
+    pub deployment_notes: Option<Arc<str>>,
 }
 
 impl DbOverrides {
@@ -328,6 +345,9 @@ impl DbOverrides {
                         out.datafusion_config_maintenance = Some(Arc::new(parsed));
                     }
                 }
+                DEPLOYMENT_NOTES => {
+                    out.deployment_notes = value.as_str().map(Arc::from);
+                }
                 other => bail!("settings key {other:?} is registered but not handled"),
             }
         }
@@ -363,6 +383,9 @@ impl DbOverrides {
         }
         if self.datafusion_config_maintenance.is_some() {
             keys.push(DATAFUSION_CONFIG_MAINTENANCE);
+        }
+        if self.deployment_notes.is_some() {
+            keys.push(DEPLOYMENT_NOTES);
         }
         keys
     }
@@ -592,6 +615,15 @@ impl SettingsSource {
             ServiceRole::Maintenance => &o.datafusion_config_maintenance,
         };
         Ok(stored.clone().unwrap_or_default())
+    }
+
+    /// The stored deployment notes, or `None` when unset or blank so a saved empty editor behaves
+    /// like no notes. Has no env fallback.
+    pub async fn deployment_notes(&self) -> Result<Option<Arc<str>>> {
+        let o = self.overrides().await?;
+        Ok(o.deployment_notes
+            .clone()
+            .filter(|notes| !notes.trim().is_empty()))
     }
 
     /// Best-effort startup diagnostic: warns about each env var that is set but ignored because

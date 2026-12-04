@@ -1,3 +1,4 @@
+use super::deployment_notes_table_function::register_deployment_notes;
 use super::http_utils::get_client_ip;
 use super::query_admission::{AdmissionPermit, AdmissionScheduler};
 use super::query_audit::{OutputStats, QueryAuditRecord, ScanMetrics, aggregate_scan_metrics};
@@ -957,6 +958,7 @@ impl FlightSqlServiceImpl {
         )
         .await
         .map_err(|e| audit_state.fail(status!("error in make_session_context", e)))?;
+        register_deployment_notes(&ctx, self.settings.clone());
         let context_init_duration = now() - session_begin;
         audit_state.context_init_ms = session_begin_instant.elapsed().as_secs_f64() * 1000.0;
 
@@ -1703,6 +1705,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
         )
         .await
         .map_err(|e| status!("error in make_session_context", e))?;
+        register_deployment_notes(&ctx, self.settings.clone());
 
         // No `QueryAuditState`/audit record exists on this RPC (it only plans the
         // query, never executes it) -- this id exists solely so the client-facing

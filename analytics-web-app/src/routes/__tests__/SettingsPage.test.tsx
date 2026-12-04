@@ -53,6 +53,7 @@ function entries(stored: Record<string, unknown> = {}) {
     base('retention_by_stream_tag', 'tag_horizons', {}, null),
     base('datafusion_config_query', 'datafusion_config', {}, null),
     base('datafusion_config_maintenance', 'datafusion_config', {}, null),
+    base('deployment_notes', 'markdown', '', null),
   ]
 }
 
@@ -99,7 +100,7 @@ describe('SettingsPage', () => {
     await screen.findByText('self_service_mint')
     expect(screen.getAllByText('Database')).toHaveLength(1)
     expect(screen.getAllByText('Env / default')).toHaveLength(3)
-    expect(screen.getAllByText('Default')).toHaveLength(3)
+    expect(screen.getAllByText('Default')).toHaveLength(4)
     expect(screen.getByLabelText('Reset self_service_mint')).toBeInTheDocument()
     expect(screen.queryByLabelText('Reset public_view_sets')).not.toBeInTheDocument()
   })
@@ -179,8 +180,8 @@ describe('SettingsPage', () => {
     renderPage()
 
     await screen.findByText('retention_by_stream_tag')
-    expect(screen.getAllByText(/no env fallback/)).toHaveLength(3)
-    expect(screen.getAllByText('Default')).toHaveLength(3)
+    expect(screen.getAllByText(/no env fallback/)).toHaveLength(4)
+    expect(screen.getAllByText('Default')).toHaveLength(4)
   })
 
   it('rejects 0 days in the days editor', async () => {
@@ -250,6 +251,22 @@ describe('SettingsPage', () => {
 
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(writes[0].body).toEqual({ value: { 'datafusion.execution.batch_size': '4096' } })
+  })
+
+  it('previews stored markdown and submits the typed string from a textarea', async () => {
+    const { writes } = installFetchMock({ deployment_notes: '# Notes\nprefer errors' })
+    renderPage()
+
+    await screen.findByText(/prefer errors/)
+    fireEvent.click(screen.getByLabelText('Edit deployment_notes'))
+    const textarea = screen.getByLabelText('Notes (markdown)')
+    expect(textarea.tagName).toBe('TEXTAREA')
+    expect(textarea).toHaveValue('# Notes\nprefer errors')
+    fireEvent.change(textarea, { target: { value: 'use log_entries sparingly' } })
+    fireEvent.click(screen.getByText('Save'))
+
+    await waitFor(() => expect(writes).toHaveLength(1))
+    expect(writes[0].body).toEqual({ value: 'use log_entries sparingly' })
   })
 
   it('blocks Save on empty or duplicate DataFusion keys and empty values', async () => {

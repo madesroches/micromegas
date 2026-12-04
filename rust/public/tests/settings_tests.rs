@@ -571,3 +571,56 @@ async fn settings_datafusion_config_logs_once_per_distinct_value() {
         ]
     );
 }
+
+#[test]
+fn markdown_accepts_any_string_and_rejects_other_json() {
+    let s = spec("deployment_notes");
+    assert!(s.validate(&json!("")).is_ok());
+    assert!(s.validate(&json!("# Notes\nuse the errors view")).is_ok());
+    assert!(s.validate(&json!(1)).is_err());
+    assert!(s.validate(&json!(["a"])).is_err());
+    assert!(s.validate(&json!({"a": 1})).is_err());
+}
+
+#[test]
+fn a_deployment_notes_row_fills_the_field_and_is_listed_as_stored() {
+    let parsed =
+        DbOverrides::from_rows(rows(&[("deployment_notes", json!("hello"))])).expect("parse");
+    assert_eq!(parsed.deployment_notes.as_deref(), Some("hello"));
+    assert!(parsed.stored_keys().contains(&"deployment_notes"));
+}
+
+#[tokio::test]
+async fn deployment_notes_is_none_when_unset_or_blank() {
+    let source = |notes: Option<&str>| {
+        SettingsSource::with_overrides(
+            env_with(&[], SelfServiceSettings::default()),
+            DbOverrides {
+                deployment_notes: notes.map(Arc::from),
+                ..DbOverrides::default()
+            },
+        )
+    };
+    assert!(
+        source(None)
+            .deployment_notes()
+            .await
+            .expect("unset")
+            .is_none()
+    );
+    assert!(
+        source(Some("  \n\t"))
+            .deployment_notes()
+            .await
+            .expect("blank")
+            .is_none()
+    );
+    assert_eq!(
+        source(Some("hello"))
+            .deployment_notes()
+            .await
+            .expect("set")
+            .as_deref(),
+        Some("hello")
+    );
+}

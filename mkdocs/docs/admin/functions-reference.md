@@ -499,6 +499,28 @@ invisible only to a non-admin who holds no other grant on that same `(audience, 
 who does (e.g. an admin-created `('public', 'read', 'user:<id>')` row) sees the seeded row too,
 same as any other row on a pair they hold.
 
+### `deployment_notes()`
+
+!!! note "Caller-scoped, not admin-gated"
+    Registered for **every** authenticated caller, not only admins: the notes are meant for
+    everyone who queries the deployment.
+
+**Description**: Returns the markdown document stored in the `deployment_notes` setting
+(**Admin → Settings**, see [Authorization → Settings](authorization.md#settings)): environment
+conventions, preferred views, row counts and stricter time windows for the largest views.
+
+**Usage**:
+```sql
+SELECT body FROM deployment_notes();
+```
+
+**Returns**: Table with one column, `body` (String), and one row. No row when the setting is
+unset or blank. No arguments.
+
+A change reaches every query within one settings cache refresh
+(`MICROMEGAS_AUTH_CACHE_TTL_SECONDS`, 60 s by default). The `micromegas-query` skill reads it
+together with the view set names in its first query.
+
 ### Incident runbook
 
 1. **Find the offender.** Query the [audit log](../query-guide/query-audit-log.md), grouping by

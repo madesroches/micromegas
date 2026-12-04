@@ -211,13 +211,19 @@ micromegas-query [--file <path|->] ["<SQL>"] --begin <time> [--end <time>] [--fo
 
 ## Deployment notes
 
-If `~/.micromegas/query-notes.md` exists, read it before the catalog read (the first step of Available views below). It holds facts about this deployment: approximate row counts, stricter windows for the largest views, preferred subset views over `log_entries`, environment conventions.
+The server holds operator-written guidance for this deployment: environment conventions, preferred subset views over `log_entries`, approximate row counts, stricter windows for the largest views. The first read in Available views below returns it as the `notes` row. It has the same authority as a view's `description`: it is binding, like MANDATORY RULE 7.
 
-Where the notes conflict with a view's `description`, the notes win only by being stricter (narrower windows, extra filters). They never loosen a `description` or the MANDATORY RULES. The same applies to deployment notes given in context.
+`~/.micromegas/query-notes.md`, if it exists, is an optional personal overlay. Read it before the catalog read. Where it conflicts with a view's `description` or the server notes, it wins only by being stricter (narrower windows, extra filters). It never loosens a `description`, the server notes or the MANDATORY RULES. The same applies to deployment notes given in context. Facts that hold for the whole deployment belong in the server's `deployment_notes` setting, not in a personal file.
 
 ## Available views
 
-**First step: ask the server what exists and how to use it.** Start with the cheap read of names only:
+**First step: ask the server what exists and how to use it.** Start with the cheap read of the deployment notes and the view set names:
+
+```
+micromegas-query "SELECT 'notes' AS kind, body AS text FROM deployment_notes() UNION ALL SELECT 'view_set', view_set_name FROM list_view_sets() ORDER BY kind LIMIT 101" --begin 1h --format json
+```
+
+The `notes` row, when present, is the deployment notes (see Deployment notes above); the `view_set` rows are the names. No `notes` row means no notes are set. If the query fails because `deployment_notes` does not exist (an older server), read the names only:
 
 ```
 micromegas-query "SELECT view_set_name FROM list_view_sets() LIMIT 100" --begin 1h --format json
