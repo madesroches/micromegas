@@ -173,6 +173,10 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Valid range of the OTLP exponential histogram scale.
+const MIN_EXP_SCALE: i32 = -10;
+const MAX_EXP_SCALE: i32 = 20;
+
 fn exp_bounds(scale: i32, index: i64) -> f64 {
     (index as f64 * (-f64::from(scale)).exp2()).exp2()
 }
@@ -268,6 +272,10 @@ impl OtelHistogram {
             }
             KIND_EXPONENTIAL => {
                 let scale = i32::try_from(r.sleb()?)?;
+                ensure!(
+                    (MIN_EXP_SCALE..=MAX_EXP_SCALE).contains(&scale),
+                    "OTel exponential histogram scale {scale} out of range"
+                );
                 let zero_count = r.uleb()?;
                 let zero_threshold = r.f64()?;
                 let positive = r.exp_buckets()?;

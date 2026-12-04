@@ -168,7 +168,7 @@ fn scalar_to_batch(scalar: &ScalarValue) -> Result<RecordBatch, DataFusionError>
         }
         ScalarValue::Dictionary(_, inner) => scalar_to_batch(inner.as_ref()),
         _ => Err(DataFusionError::Plan(format!(
-            "expand_histogram argument must be a struct (histogram), got: {:?}",
+            "expand_histogram argument must be a struct (histogram) or an OTel histogram binary, got: {:?}",
             scalar.data_type()
         ))),
     }
@@ -188,7 +188,7 @@ impl ExpandHistogramTableProvider {
             ScalarValue::Struct(_) | ScalarValue::Binary(_) | ScalarValue::BinaryView(_)
         ) {
             return Err(DataFusionError::Plan(format!(
-                "expand_histogram argument must be a struct (histogram), got: {:?}",
+                "expand_histogram argument must be a struct (histogram) or an OTel histogram binary, got: {:?}",
                 scalar.data_type()
             )));
         }
@@ -244,7 +244,7 @@ impl TableProvider for ExpandHistogramTableProvider {
                     let struct_array = column.as_any().downcast_ref::<StructArray>().ok_or_else(
                     || {
                         DataFusionError::Execution(format!(
-                            "expand_histogram subquery must return a struct (histogram), got {:?}",
+                            "expand_histogram subquery must return a struct (histogram) or an OTel histogram binary, got {:?}",
                             column.data_type()
                         ))
                     },

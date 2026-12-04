@@ -27,20 +27,21 @@ fn downscale(b: &ExpBuckets, shift: u32) -> ExpBuckets {
         return b.clone();
     }
     let shift = shift.min(31);
-    let new_offset = b.offset >> shift;
-    let last = (b.offset + (b.counts.len() as i32 - 1)) >> shift;
-    let mut counts = vec![0u64; (last - new_offset) as usize + 1];
+    let first = i64::from(b.offset) >> shift;
+    let last = (i64::from(b.offset) + b.counts.len() as i64 - 1) >> shift;
+    let mut counts = vec![0u64; (last - first) as usize + 1];
     for (j, c) in b.counts.iter().enumerate() {
-        let index = (b.offset + j as i32) >> shift;
-        let slot = &mut counts[(index - new_offset) as usize];
+        let index = (i64::from(b.offset) + j as i64) >> shift;
+        let slot = &mut counts[(index - first) as usize];
         *slot = slot.saturating_add(*c);
     }
     ExpBuckets {
-        offset: new_offset,
+        offset: first as i32,
         counts,
     }
 }
 
+/// Both inputs must already share a scale.
 fn add_buckets(a: &ExpBuckets, b: &ExpBuckets) -> ExpBuckets {
     if a.counts.is_empty() {
         return b.clone();
@@ -49,15 +50,42 @@ fn add_buckets(a: &ExpBuckets, b: &ExpBuckets) -> ExpBuckets {
         return a.clone();
     }
     let lo = a.offset.min(b.offset);
-    let hi = (a.offset + a.counts.len() as i32).max(b.offset + b.counts.len() as i32);
-    let mut counts = vec![0u64; (hi - lo) as usize];
+    let hi = (i64::from(a.offset) + a.counts.len() as i64)
+        .max(i64::from(b.offset) + b.counts.len() as i64);
+    let mut counts = vec![0u64; (hi - i64::from(lo)) as usize];
     for src in [a, b] {
         for (j, c) in src.counts.iter().enumerate() {
-            let slot = &mut counts[(src.offset - lo) as usize + j];
+            let slot = &mut counts[(i64::from(src.offset) - i64::from(lo)) as usize + j];
             *slot = slot.saturating_add(*c);
         }
     }
     ExpBuckets { offset: lo, counts }
+}
+
+fn shift_between(from: i32, to: i32) -> u32 {
+    (i64::from(from) - i64::from(to)).clamp(0, 31) as u32
+}
+
+/// Index range covered by `b` once downscaled by `shift`, computed without allocating.
+fn shifted_range(b: &ExpBuckets, shift: u32) -> Option<(i64, i64)> {
+    if b.counts.is_empty() {
+        return None;
+    }
+    Some((
+        i64::from(b.offset) >> shift,
+        (i64::from(b.offset) + b.counts.len() as i64 - 1) >> shift,
+    ))
+}
+
+/// Number of buckets spanned by the union of two ranges downscaled to `scale`.
+fn merged_span(a: (&ExpBuckets, i32), b: (&ExpBuckets, i32), scale: i32) -> usize {
+    let ranges = [a, b]
+        .into_iter()
+        .filter_map(|(r, from)| shifted_range(r, shift_between(from, scale)));
+    let (lo, hi) = ranges.fold((i64::MAX, i64::MIN), |(lo, hi), (l, h)| {
+        (lo.min(l), hi.max(h))
+    });
+    if lo > hi { 0 } else { (hi - lo + 1) as usize }
 }
 
 /// Moves into the zero bucket every bucket whose upper edge is within `threshold`, returning the
@@ -99,14 +127,20 @@ fn merge_exponential(a: &OtelHistogram, b: &OtelHistogram) -> Result<OtelBuckets
     else {
         unreachable!("caller checks both sides are exponential");
     };
-    let mut scale = *scale_a.min(scale_b);
     let widest_input = [pos_a, neg_a, pos_b, neg_b]
         .iter()
         .map(|r| r.counts.len())
         .max()
         .unwrap_or(0);
     let cap = MAX_EXP_BUCKETS.max(widest_input);
-    let shift = |from: i32| (from - scale) as u32;
+    // Pick the final scale before allocating: a dense merge of far-apart buckets can be huge.
+    let mut scale = *scale_a.min(scale_b);
+    while merged_span((pos_a, *scale_a), (pos_b, *scale_b), scale) > cap
+        || merged_span((neg_a, *scale_a), (neg_b, *scale_b), scale) > cap
+    {
+        scale -= 1;
+    }
+    let shift = |from: i32| shift_between(from, scale);
     let mut positive = add_buckets(
         &downscale(pos_a, shift(*scale_a)),
         &downscale(pos_b, shift(*scale_b)),
@@ -117,14 +151,8 @@ fn merge_exponential(a: &OtelHistogram, b: &OtelHistogram) -> Result<OtelBuckets
     );
     let threshold = threshold_a.max(*threshold_b);
     let mut zero_count = zero_a.saturating_add(*zero_b);
-    // Shrinking the span first keeps the downscale loop from doing needless work.
     zero_count = zero_count.saturating_add(fold_into_zero(&mut positive, scale, threshold));
     zero_count = zero_count.saturating_add(fold_into_zero(&mut negative, scale, threshold));
-    while positive.counts.len() > cap || negative.counts.len() > cap {
-        positive = downscale(&positive, 1);
-        negative = downscale(&negative, 1);
-        scale -= 1;
-    }
     Ok(OtelBuckets::Exponential {
         scale,
         zero_count,

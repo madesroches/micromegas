@@ -35,8 +35,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Returns `time_unix_nano` as `i64` unless it's zero, in which case the data point is
-/// logged and skipped. Shared by `append` (Sum/Gauge) and `append_summary`, which only
-/// differ in the `kind` word used in the log message.
+/// logged and skipped. `kind` is the word used in the log message.
 pub(super) fn nonzero_time_nanos(
     kind: &str,
     metric_name: &str,

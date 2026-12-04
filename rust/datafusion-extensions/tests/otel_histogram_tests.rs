@@ -664,3 +664,33 @@ mod serde_like {
         }
     }
 }
+
+#[test]
+fn merge_exponential_far_apart_high_scale_values_stays_within_cap() {
+    // Single-value histograms at 1e-3 and 1e3 on scale 20
+    let index = |v: f64| (v.log2() * 2f64.powi(20)).floor() as i32;
+    let a = exponential(20, 0, 0.0, (index(1e-3), &[1]), (0, &[]));
+    let b = exponential(20, 0, 0.0, (index(1e3), &[1]), (0, &[]));
+    let m = merge(&a, &b).expect("merge");
+    let (scale, _, positive, _) = exp_parts(&m);
+    assert!(scale < 20);
+    assert!(positive.counts.len() <= 160);
+    assert_eq!(positive.counts.iter().sum::<u64>(), 2);
+}
+
+#[test]
+fn merge_exponential_extreme_offsets_do_not_panic() {
+    let a = exponential(0, 0, 0.0, (i32::MIN, &[1]), (i32::MAX, &[1]));
+    let b = exponential(0, 0, 0.0, (i32::MAX, &[1]), (i32::MIN, &[1]));
+    let m = merge(&a, &b).expect("merge");
+    let (_, _, positive, negative) = exp_parts(&m);
+    assert!(positive.counts.len() <= 160);
+    assert!(negative.counts.len() <= 160);
+    assert_eq!(m.count, 4);
+}
+
+#[test]
+fn decode_rejects_out_of_range_exponential_scale() {
+    let h = exponential(21, 0, 0.0, (0, &[1]), (0, &[]));
+    assert!(OtelHistogram::decode(&h.encode()).is_err());
+}
