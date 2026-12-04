@@ -80,9 +80,8 @@ The view set is `blocks` and the instance id is the process id (`Uuid`).
 - **Schema.**
   - The schema is `blocks_view_schema()`: identical columns, so users query it like `blocks` and
     the consumers' SQL runs unchanged.
-  - The file schema hash is `process_blocks_file_schema_hash()` = `blocks_file_schema_hash()`
-    followed by one instance version byte (`1`). A `blocks` schema bump therefore invalidates
-    every instance. The extra byte lets the derivation change without touching `blocks`.
+  - The file schema hash is `blocks_file_schema_hash()` unchanged, so a `blocks` schema bump
+    invalidates every instance.
 - **Time filter and bounds** are the same as `BlocksView` (`begin_time`/`insert_time`), and so is
   the sort order: `get_reported_sort_order` returns `["insert_time"]`.
 - **Merges.** `merge_partitions` and `get_merged_partition_sort_order` reuse `BlocksView`'s
@@ -91,7 +90,8 @@ The view set is `blocks` and the instance id is the process id (`Uuid`).
 - **`get_update_group`** returns `None`: the daemon never touches it.
 - **`jit_update(lakehouse, query_range)`:**
   - With `None`, use `[process.start_time, now]`, like `MetricsView::jit_update`. Find the
-    process with `find_process`.
+    process with `find_process`, using `lakehouse.default_audience()` as `metrics_view.rs:168`
+    does.
   - With `Some(range)`, extend it to `TimeRange::new(range.begin, now)`. Blocks whose events
     fall inside the range can be inserted after `range.end`, and global `blocks` returns them
     (`begin_time <= end AND insert_time >= begin`), so a direct
@@ -100,8 +100,7 @@ The view set is `blocks` and the instance id is the process id (`Uuid`).
     - `on_demand_sources`: none.
     - `extract_sources`: `[global blocks ViewMetadata]`.
     - snapshot scope: global `blocks` only (§2).
-    - `max_jit_src_bytes`: `DEFAULT_MAX_JIT_SRC_DATA` (`view_definition.rs:55`), as
-      `processes_view.rs` and `streams_view.rs` use it.
+    - `max_jit_src_bytes`: `i64::MAX`, so a stale unit is always written whole.
 - **`make_batch_partition_spec(lakehouse, existing_partitions, range)`**, which is the probe:
   - `record_count = global_blocks_count(&existing_partitions.partitions, range)`, a pure
     function. It sums `hash_to_object_count(source_data_hash)` over the global `blocks`
@@ -129,7 +128,9 @@ appears. A global partition that straddles several instance buckets is counted w
 them. That is consistent, because both the probe and the recorded value use the same rule. When
 promotion merges such buckets, the merged row's summed hash over-counts, and the coarse unit is
 judged stale and rewritten once. It then converges, because `settle_units` grows later units to
-contain that row.
+contain that row. The byte-cap split path is disabled (`max_jit_src_bytes = i64::MAX`) because
+split leaves would each count a straddling global partition whole, so their counts would not sum
+to the unit's probe and the unit would stay stale.
 
 ### 2. Snapshot scope in `update_on_demand_view`
 
@@ -151,9 +152,11 @@ inside `resolve_conflict`.
   `fetch_process_blocks` signatures: replace `blocks_view: &BlocksView` with
   `blocks: &ProcessBlocksView`. Only the file schema and the partition source change; every
   existing SQL pass stays as written.
-- **New helper** `instance_partitions(lakehouse, &ProcessBlocksView, query_range) -> Result<(TimeRange, PartitionCache)>`:
-  1. Computes `begin = query_range.begin.duration_trunc(rung)?`, where `rung` is the consumer's
-     coarsest rung/slice (`config.rungs(query_range).0`).
+- **New helper** `instance_partitions(lakehouse, &ProcessBlocksView, query_range, rung: TimeDelta) -> Result<(TimeRange, PartitionCache)>`.
+  `generate_process_jit_partitions` calls it with its `rung` and `generate_stream_jit_partitions`
+  with its `slice`, and each passes the result on (the stream generator to `get_insert_time_range`):
+  1. Computes `begin = query_range.begin.duration_trunc(rung)?`, where `rung` is the parameter
+     (the consumer's coarsest rung/slice).
   2. Calls `blocks.jit_update(lakehouse, Some(TimeRange::new(begin, query_range.end)))`;
      `jit_update` extends the end to `now` (§1).
   3. Returns the instance's partitions over `[begin, now]`
@@ -174,7 +177,7 @@ inside `resolve_conflict`.
 - **`generate_stream_jit_partitions` / `get_insert_time_range`:** same change. The instance is
   keyed by the stream's `process.process_id`; the SQL keeps filtering on `stream_id`.
 - **Call sites:** `update_insert_time_jit_view`, `net_spans_view.rs` and `thread_spans_view.rs`
-  build `ProcessBlocksView::new(process_id, default_audience)` in place of `BlocksView::new`.
+  build `ProcessBlocksView::new(process_id)` in place of `BlocksView::new`.
   The compiler enumerates every site through the signature change.
 
 ### 4. Registration
@@ -186,16 +189,19 @@ Add a `BlocksViewMaker { default_audience }` and register it with
 - A UUID returns `ProcessBlocksView`.
 - Anything else is an error, as the other makers do.
 
+`default_audience` serves only the `global` branch; `ProcessBlocksView` does not use it.
+
 The global `blocks` view stays in `global_views`, so `SELECT ... FROM blocks` is unchanged. The
 SQL surface is additive only: a new instance kind, with no column, name or type change.
 
 ```
 consumer jit_update(query_range)
-   └─ instance_partitions ── ProcessBlocksView::jit_update([begin, now])
-   │                            └─ update_on_demand_view(scope = global blocks)
-   │                                 probe: Σ global source_data_hash (metadata only)
-   │                                 stale unit → extract pid rows from global partitions
-   └─ passes 1-4 over the instance partitions (tiny) → buckets → consumer writes
+   └─ generate_*_jit_partitions
+      ├─ instance_partitions ── ProcessBlocksView::jit_update([begin, now])
+      │                            └─ update_on_demand_view(scope = global blocks)
+      │                                 probe: Σ global source_data_hash (metadata only)
+      │                                 stale unit → extract pid rows from global partitions
+      └─ passes 1-4 over the instance partitions (tiny) → buckets → consumer writes
 ```
 
 ## Implementation Steps
@@ -204,12 +210,13 @@ consumer jit_update(query_range)
    - Factor the merger pair and its selection into a shared helper, e.g.
      `BlocksMergers::new(schema)` with `merge`/`merged_sort_order` methods.
    - Make `insert_time_sort_order` `pub(crate)`.
-2. Create `process_blocks_view.rs` with `ProcessBlocksView`, `process_blocks_file_schema_hash`,
-   `global_blocks_count` and `BlocksViewMaker`. Register the module in `lakehouse/mod.rs`.
+2. Create `process_blocks_view.rs` with `ProcessBlocksView`, `global_blocks_count` and `BlocksViewMaker`. Register the module in `lakehouse/mod.rs`.
 3. `on_demand_jit.rs`: add `SnapshotScope` and thread it through `update_on_demand_view`,
    `snapshot_sources` and `resolve_conflict`. `sql_batch_view.rs` passes `SnapshotScope::AllViews`.
 4. `jit_partitions.rs`:
-   - Add `instance_partitions`.
+   - Add `instance_partitions` (with its `rung` parameter), called from the two generators.
+   - `generate_stream_jit_partitions_segment` keeps taking `&BlocksView` unchanged: it only reads
+     the partitions it is given.
    - Switch `generate_process_jit_partitions`, `generate_stream_jit_partitions`,
      `get_insert_time_range`, `fetch_process_blocks`, `fetch_bucket_counts`,
      `fetch_stream_metadata_map` and `update_insert_time_jit_view` to the instance.
@@ -217,7 +224,8 @@ consumer jit_update(query_range)
 5. `net_spans_view.rs` and `thread_spans_view.rs`: build the instance.
 6. `view_factory.rs`: register `BlocksViewMaker`. Update the module docs' `## blocks` section.
 7. Fix the tests that call the generators with a global `BlocksView`:
-   `jit_process_batch_db_test.rs` and `thread_spans_ordering_db_test.rs:2301`.
+   `jit_process_batch_db_test.rs` and the `thread_spans_ordering_db_test.rs` callers of
+   `generate_stream_jit_partitions` (not the `_segment` variant, which is unchanged).
 8. `CHANGELOG.md`: add an Unreleased entry for the additive SQL change
    (`view_instance('blocks', process_id)`), with a **Minor breaking change** clause naming the
    re-signed functions: `generate_process_jit_partitions`, `generate_stream_jit_partitions`,
@@ -251,7 +259,7 @@ consumer jit_update(query_range)
   on clock agreement between hosts. The summed global `source_data_hash` costs metadata only and
   survives merges inside a unit (coarser merges cost a one-time re-extract).
 - **Reusing `update_on_demand_view` vs. a bespoke driver.** Reusing it brings bucket planning,
-  unit growth, the byte cap, overlap-race handling and promotion of small open-edge partitions,
+  unit growth, overlap-race handling and promotion of small open-edge partitions,
   which the issue asks for, with only the snapshot scope added. A bespoke driver would duplicate
   all of it.
 - **A separate `ProcessBlocksView` vs. branching inside `BlocksView`.** The global view is
@@ -295,7 +303,6 @@ No-DB unit tests in `rust/analytics/tests/process_blocks_view_tests.rs`:
   - uses Aligned intersection: a partition touching the range edge from outside is excluded, a
     straddling one counts whole;
   - returns 0 with no partitions.
-- `process_blocks_file_schema_hash` starts with `blocks_file_schema_hash()` and differs from it.
 - `BlocksViewMaker`: `global` returns the global view, a UUID returns an instance whose view set
   is `blocks` and whose instance id is that UUID, and a non-UUID is an error.
 - `ProcessBlocksView::get_update_group()` is `None`, and its schema equals `blocks_view_schema()`.
