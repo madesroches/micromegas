@@ -99,8 +99,7 @@ exponential: scale sleb128, zero_count uleb128, zero_threshold f64 LE,
 ```
 
 `decode` fails with a clear error on a short buffer, a bad magic, an unknown version or kind,
-trailing bytes, or an explicit `counts.len() != bounds.len() + 1`. Magic + version reject an HLL
-sketch or any other Binary value. LEB128 is hand-rolled (about 20 lines) so the crate gets no
+trailing bytes, or an explicit `counts.len() != bounds.len() + 1`. LEB128 is hand-rolled (about 20 lines) so the crate gets no
 new dependency. The blob duplicates `count/sum/min/max` from the row's columns because UDF
 inputs and `sum_histograms` outputs must be self-contained.
 
@@ -136,8 +135,10 @@ negative:{offset, bucket_counts}}`. Use it with `jsonb_format_json` to read it. 
 
 ### 3. Widened UDF signatures
 
-Rewrite each UDF as a `ScalarUDFImpl` (or `AggregateUDFImpl` for `sum_histograms`) whose
-signature is `Signature::one_of([Exact(native), Exact(Binary), Exact(BinaryView)], Immutable)`.
+Rebuild the four scalar UDFs with `ScalarUDF::from(SimpleScalarUDF::new_with_signature(name,
+signature, return_type, fun))`, keeping the existing free functions (their return types are
+fixed). Use an `AggregateUDFImpl` only for `sum_histograms`. The signature is
+`Signature::one_of([Exact(native), Exact(Binary), Exact(BinaryView)], Immutable)`.
 `quantile_from_histogram` adds the `Float64` second argument to each variant. Dispatch on the
 argument's `DataType` once per batch:
 - the native struct goes to the existing code path, unchanged
@@ -152,7 +153,10 @@ Names, the native signatures and native results are unchanged, so existing queri
 `expand_histogram` gets Binary/BinaryView handling in three places, keeping the struct paths: the
 literal (`scalar_to_batch`) branch, the subquery/array path (downcast to a Binary/BinaryView
 array alongside the `StructArray` downcast), and `from_scalar`. This covers
-`expand_histogram((SELECT histogram FROM otel_histograms ...))`.
+`expand_histogram((SELECT histogram FROM otel_histograms ...))`. A NULL Binary/BinaryView input
+yields an empty batch, like the native null case (`expand.rs:89-91`). The `from_scalar` error
+must keep containing "must be a struct", or `rust/analytics/tests/expand_histogram_tests.rs:216`
+must be updated.
 
 ### 4. `sum_histograms` over blobs
 
@@ -215,7 +219,13 @@ ownership rewrite's column-filter branch applies with no code change.
   metric (`Histogram.aggregation_temporality` / `ExponentialHistogram.aggregation_temporality`).
 - Exemplars are not stored (see Decisions).
 - Each point is converted to an `OtelHistogram` (plain functions in the processor module, `otel_histogram_from_point(&HistogramDataPoint)` and `otel_histogram_from_exp_point(&ExponentialHistogramDataPoint)`; `From` impls would break the orphan rule) and
-  encoded into the `histogram` column.
+  encoded into the `histogram` column. Mapping of edge cases (a processor `Err` would drop the
+  whole block, so bad points are skipped instead):
+  - empty `bucket_counts` with empty `explicit_bounds` → `counts = [count]` (the no-bounds
+    single-bucket case)
+  - `None` exponential `positive`/`negative` → `offset 0, counts []`
+  - any other `bucket_counts.len() != explicit_bounds.len() + 1` → skip the point with `debug!`
+    and `return Ok(())`, as `metrics_block_processor.rs:262-266` does
 - A `HistogramsRowBuilder` mirrors `MeasuresRowBuilder` (per-block constants, time bounds,
   `finish()` → `PartitionRowSet`). It is a separate struct, not a generalized one: the column
   sets differ, and generalizing would contort both.
@@ -234,9 +244,7 @@ FORMAT_OTLP_METRICS => OtelHistogramsBlockProcessor
 FORMAT_TRANSIT      => SkipBlockProcessor   // returns Ok(None) without fetching the payload
 ```
 
-`SkipBlockProcessor` (in `block_partition_spec.rs`, next to the trait) exists so native metrics
-blocks don't trigger the per-block "no block processor" warning. It doesn't download their
-payloads either.
+`SkipBlockProcessor` (in `block_partition_spec.rs`, next to the trait).
 
 **Registration** (`view_factory.rs`):
 - add `OtelHistogramsViewMaker {}.make_view("global")?` to `global_views`
@@ -261,9 +269,9 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
 1. Add `src/histogram/otel_codec.rs`: `OtelHistogram`, `OtelBuckets`, `ExpBuckets`, `Bucket`,
    LEB128 helpers, `encode`/`decode`/`kind`/`bucket_list`. Export it from `histogram/mod.rs`.
 2. Add a `BinaryViewArray` arm to `create_binary_accessor` in `src/binary_column_accessor.rs`.
-3. Add the OTel quantile estimator in `quantile.rs`. Convert `quantile_from_histogram` to a
-   `ScalarUDFImpl` with the one_of signature.
-4. Convert `count_from_histogram`, `sum_from_histogram` (`accessors.rs`) and
+3. Add the OTel quantile estimator in `quantile.rs`. Build `quantile_from_histogram` with
+   `ScalarUDF::from(SimpleScalarUDF::new_with_signature(...))` and the one_of signature.
+4. Build `count_from_histogram`, `sum_from_histogram` (`accessors.rs`) and
    `variance_from_histogram` (`variance.rs`) the same way. Keep the `make_*_udf()` constructors
    so `lib.rs` registration is unchanged.
 5. Add `src/histogram/otel_merge.rs` (`merge`, `OtelHistogramAccumulator`). Convert
@@ -277,7 +285,8 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
 8. Add `SkipBlockProcessor` to `lakehouse/block_partition_spec.rs`.
 9. Add `otel/histograms_table.rs` (schema), `otel/histograms_block_processor.rs`, and
    `otel/histograms_view.rs`. Register them in `otel/mod.rs`. Make `nonzero_time_nanos`
-   `pub(super)`.
+   `pub(super)`. Also add `otel_histograms` to the OTLP view-set doc comments at
+   `lakehouse/otel/attrs.rs:10` and `lakehouse/mod.rs:87`.
 10. Register the view in `lakehouse/view_factory.rs` and add
     `lakehouse/view_descriptions/otel_histograms.md`.
 11. Update the debug messages and module doc in `otel/metrics_block_processor.rs`.
@@ -290,6 +299,9 @@ merge those; delta series merge directly. A differencing UDF is out of scope.
 
 **Phase C — docs**
 13. Update the docs (see Documentation).
+14. Add an Unreleased entry to `CHANGELOG.md`: the new `otel_histograms` view,
+    `otel_histogram_to_jsonb`, and the histogram UDFs widened to accept the blob (additive SQL
+    change).
 
 ## Files to Modify
 
@@ -310,6 +322,9 @@ Modified:
 - `rust/datafusion-extensions/src/binary_column_accessor.rs`
 - `rust/analytics/src/lakehouse/{block_partition_spec,view_factory,ownership_rewrite,audience_guard}.rs`
 - `rust/analytics/src/metadata.rs`
+- `rust/analytics/src/lakehouse/otel/attrs.rs`
+- `rust/analytics/src/lakehouse/mod.rs`
+- `CHANGELOG.md`
 - `rust/analytics/src/lakehouse/view_descriptions/{processes,blocks}.md`
 - `mkdocs/docs/when-to-use/agent-observability.md`
 - `mkdocs/docs/query-guide/index.md`
@@ -372,8 +387,13 @@ Modified:
 - `mkdocs/docs/query-guide/index.md:44-52`: add an `otel_histograms` row to the view-list table.
 - `mkdocs/docs/admin/authorization.md:192-195`: add `otel_histograms` to the audience-column view
   sets.
-- `doc/how_to_query/README.md:582-640` and `:440-450`: note that the histogram functions also
-  accept the `otel_histograms.histogram` blob, not only the native struct.
+- `mkdocs/docs/query-guide/schema-reference.md:645-651`: in the Audience section, change "all
+  six views" to seven and add `otel_histograms` to its list.
+- `mkdocs/docs/admin/authorization.md:160`: add `otel_histograms` to the views that inherit the
+  block's stamp.
+- `doc/how_to_query/README.md:582-683` and `:440-450`: note that the histogram functions also
+  accept the `otel_histograms.histogram` blob, not only the native struct. This range includes
+  `sum_histograms` (:668-679): Binary in gives Binary out.
 - `rust/public/src/servers/mcp/skills/micromegas-query/SKILL.md`: update the histogram functions
   list, add `otel_histograms` to the sizing-views list (:403) and the tag-to-view map (:409), then
   sync `claude-plugin/skills/micromegas-query/SKILL.md` with
@@ -396,7 +416,7 @@ via `every_default_view_set_has_a_description` (`rust/analytics/tests/catalog_te
 `rust/datafusion-extensions/tests/otel_histogram_tests.rs`:
 - Codec: round-trip for explicit (with and without sum/min/max, empty bounds) and exponential
   (negative scale, negative buckets, zero bucket) histograms. `decode` rejects an HLL sketch
-  (build one with `make_hll` in a SessionContext), bad magic, an unknown version, truncation,
+  (serialize an `HllSketch::new(14, HllType::Hll4)` directly, as `tests/hll_tests.rs` does), bad magic, an unknown version, truncation,
   trailing bytes, and a counts/bounds length mismatch.
 - `bucket_list`: explicit outer edges with and without min/max, including an empty first/last
   bucket with min/max inside the bounds (e.g. bounds [0,5,10], min=7); exponential bucket boundaries at
@@ -423,6 +443,10 @@ via `every_default_view_set_has_a_description` (`rust/analytics/tests/catalog_te
 - A `ResourceMetrics` holding one Histogram, one ExponentialHistogram, and a Gauge gives 2 rows.
   Check the kind/name/unit/target/count/sum/min/max/temporality/start_time (NULL when 0)
   columns, and that each `histogram` blob decodes back to the input buckets.
+- A Histogram point with empty `bucket_counts` and empty bounds encodes `counts = [count]`; an
+  exponential point with `None` positive/negative encodes `offset 0, counts []`; a point with
+  `bucket_counts.len() != explicit_bounds.len() + 1` produces no row and the block still
+  processes.
 - `NO_RECORDED_VALUE` and `time_unix_nano == 0` points produce no rows. A block with only Gauge
   data produces `None`.
 - `SkipBlockProcessor` returns `None` for a transit block.
