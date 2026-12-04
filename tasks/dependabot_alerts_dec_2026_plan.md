@@ -35,9 +35,7 @@ The packages are resolved by yarn berry (lockfile `__metadata.version: 9`) and n
 - Yarn projects: `yarn up -R <pkg>` (recursive upgrade within the declared ranges). Run in the root, `analytics-web-app`, `welcome` and `doc/intro-micromegas`, naming only the packages each lockfile contains.
 - `doc/high-frequency-observability`: `npm update dompurify` (lockfile only, direct dependency range `^3.4.17` already allows 3.5.x).
 
-Only if a yarn project refuses to move a package (a parent pins an exact version) add a `resolutions` entry following the existing alphabetical convention in that `package.json`, and note it in the changelog line.
-
-`websocket-driver` is the only 0.x minor jump (0.7 to 0.8), and the root `package.json` `resolutions` entry `"websocket-driver": "^0.7.5"` blocks it, so `yarn up -R websocket-driver` cannot reach the fix. Bump that entry to `"websocket-driver": "^0.8.2"` before the root `yarn up -R`. It is only reached from `tiny-lr`, a dev-time live-reload server, so runtime exposure is nil; still, keep the bump so the alerts close.
+`websocket-driver` is the only 0.x minor jump (0.7 to 0.8), and the root `package.json` `resolutions` entry `"websocket-driver": "^0.7.5"` blocks it, so `yarn up -R websocket-driver` cannot reach the fix. Bump that entry to `"websocket-driver": "^0.8.2"` before the root `yarn up -R`.
 
 ## Implementation Steps
 1. Work on `dependabot-alerts-dec-2026` (branched from the plan's branch).
@@ -66,8 +64,10 @@ Only if a yarn project refuses to move a package (a parent pins an exact version
 No new automated tests: no behavior changes, only dependency versions.
 - `yarn install --immutable` in each yarn project, and `npm ci` in `doc/high-frequency-observability`, to confirm the lockfiles are consistent.
 - `analytics-web-app`: `yarn type-check`, `yarn lint`, `yarn test` (it uses `ws` and `cross-spawn` through its tooling).
-- `welcome`, `doc/intro-micromegas` and `doc/high-frequency-observability`: their build commands (`yarn build` / `npm run build`), since `dompurify` is exercised at build time through `mermaid`.
-- Root: `yarn workspace micromegas-micromegas-datasource build`, run from the root (`terser` and `websocket-driver` come via the grafana webpack tooling).
+- `welcome`: `yarn build` (its tooling uses `cross-spawn`).
+- `doc/intro-micromegas` and `doc/high-frequency-observability`: their build commands (`yarn build` / `npm run build`), since `dompurify` is exercised at build time through `mermaid`.
+- Root: `yarn workspace micromegas-micromegas-datasource build`, run from the root, for `terser` only (the production build never loads `websocket-driver`).
+- Root: `yarn workspace micromegas-micromegas-datasource dev` as a smoke check for the `websocket-driver` bump: `webpack-livereload-plugin` -> `tiny-lr` -> `faye-websocket` -> `websocket-driver` is loaded only in development mode (`grafana/.config/webpack/webpack.config.ts:189`). Confirm the livereload server starts (port 35729) without errors.
 - After merge, confirm GitHub re-scans and the alerts close. Do not dismiss any alert that stays open.
 
 ## Open Questions
