@@ -107,9 +107,8 @@ fn spans_bounds(rs: &ResourceSpans) -> Option<(i64, i64, i32)> {
 const SUMMARY_MAX_ROWS_PER_POINT: i32 = 4;
 
 /// Walks `ResourceMetrics` for min/max `time_unix_nano` across every Sum/Gauge/Histogram/
-/// Summary point. Histogram/ExponentialHistogram points still count toward bounds even
-/// though the materialization processor drops them (bucket-level data doesn't fit a
-/// scalar `value` column); Summary now fans out into up to `SUMMARY_MAX_ROWS_PER_POINT`
+/// Summary point. Histogram/ExponentialHistogram points become one `otel_histograms` row
+/// each rather than `measures` rows; Summary fans out into up to `SUMMARY_MAX_ROWS_PER_POINT`
 /// rows (count/sum/min/max; only non-min/max quantiles are dropped) — keeps block
 /// insert-time predicates consistent with payload contents either way.
 fn metrics_bounds(rm: &ResourceMetrics) -> Option<(i64, i64, i32)> {
