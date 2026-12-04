@@ -66,7 +66,7 @@ In `rust/public/src/settings.rs`:
 ### `deployment_notes()` table function
 
 New file `rust/public/src/servers/deployment_notes_table_function.rs` (in the `micromegas`
-crate, next to its only caller, because it needs `SettingsSource`):
+crate, next to its only caller):
 
 - `DeploymentNotesTableFunction { settings: Arc<SettingsSource> }` implementing
   `TableFunctionImpl`; rejects any argument.
@@ -101,7 +101,7 @@ In the canonical `SKILL.md`:
 - `## Available views` first step becomes the combined read:
 
   ```
-  micromegas-query "SELECT 'notes' AS kind, body AS text FROM deployment_notes() UNION ALL SELECT 'view_set', view_set_name FROM list_view_sets() LIMIT 200" --begin 1h --format json
+  micromegas-query "SELECT 'notes' AS kind, body AS text FROM deployment_notes() UNION ALL SELECT 'view_set', view_set_name FROM list_view_sets() ORDER BY kind LIMIT 101" --begin 1h --format json
   ```
 
   If it fails because `deployment_notes` does not exist (older server), run the names-only
@@ -120,7 +120,9 @@ In the canonical `SKILL.md`:
 2. `rust/public/src/servers/deployment_notes_table_function.rs` + `pub mod` in
    `rust/public/src/servers/mod.rs`.
 3. `rust/public/src/servers/flight_sql_service_impl.rs`: call `register_deployment_notes` after
-   both `make_session_context` calls.
+   both `make_session_context` calls. Update the `with_isolation_config` doc comment in
+   `rust/public/src/servers/flight_sql_server.rs` (~:188-192): a pinned settings source also
+   ignores stored `deployment_notes` (`deployment_notes()` returns no row).
 4. Tests (see Testing Strategy).
 5. `analytics-web-app/src/lib/settings-api.ts`, `analytics-web-app/src/routes/SettingsPage.tsx`,
    `analytics-web-app/src/routes/__tests__/SettingsPage.test.tsx`.
@@ -133,6 +135,8 @@ In the canonical `SKILL.md`:
 - `rust/public/src/servers/mod.rs`
 - `rust/public/src/servers/deployment_notes_table_function.rs` (new)
 - `rust/public/src/servers/flight_sql_service_impl.rs`
+- `rust/public/src/servers/flight_sql_server.rs` (doc comment)
+- `rust/public/tests/read_policy_threading_tests.rs`
 - `rust/public/tests/settings_tests.rs`
 - `rust/public/tests/deployment_notes_tests.rs` (new)
 - `analytics-web-app/src/lib/settings-api.ts`
@@ -142,26 +146,17 @@ In the canonical `SKILL.md`:
 - `claude-plugin/skills/micromegas-query/SKILL.md` (synced)
 - `claude-plugin/.claude-plugin/plugin.json`
 - `mkdocs/docs/admin/authorization.md`, `mkdocs/docs/admin/web-app.md`,
-  `mkdocs/docs/admin/functions-reference.md`
+  `mkdocs/docs/admin/functions-reference.md`, `mkdocs/docs/query-guide/functions-reference.md`
 - `CHANGELOG.md`
-
-## Trade-offs
-
-- **Setting vs. a dedicated table.** The settings table already gives admin gating,
-  `updated_by`, reset, audit and the replica-wide TTL cache; a new table would duplicate all of
-  it for one document.
-- **UDTF in the `micromegas` crate vs. `register_lakehouse_functions`.** Putting it in
-  `analytics` would mean threading a settings abstraction through `CallerContext` or the
-  configurator for a single function; registering it next to the one holder of
-  `SettingsSource` is the smaller change.
-- **Raw textarea vs. a markdown editor/preview.** A textarea is enough for an admin-only form
-  and adds no dependency.
 
 ## Decisions
 
 - Blank stored notes are treated as unset: `deployment_notes()` returns no row.
 - `~/.micromegas/query-notes.md` is kept as a personal, tighten-only overlay rather than
   dropped, so existing users' files keep working while deployment facts move to the setting.
+- Stored as a setting rather than a new table.
+- Registered from `FlightSqlServiceImpl`, not `register_lakehouse_functions`.
+- Plain textarea, no markdown editor dependency.
 
 ## Documentation
 
@@ -172,6 +167,9 @@ In the canonical `SKILL.md`:
 - `mkdocs/docs/admin/functions-reference.md`: a `deployment_notes()` section (caller-scoped
   note like `list_audience_grants()`: available to every caller; one `body` column; no row when
   unset; refresh latency of one settings cache TTL).
+- `mkdocs/docs/query-guide/functions-reference.md`: a `#### deployment_notes()` entry next to
+  `list_view_sets()` and `list_audience_grants()`: "Available to every caller", linking to the
+  admin reference's `deployment_notes()` section.
 - `CHANGELOG.md` Unreleased entry.
 
 ## Testing Strategy
@@ -185,19 +183,20 @@ All no-DB unit tests:
   blank, `Some` with the text otherwise.
 - `rust/public/tests/deployment_notes_tests.rs`: a plain `SessionContext` with
   `register_deployment_notes` over `SettingsSource::with_overrides`; `SELECT * FROM
-  deployment_notes()` returns one `body` row when set and zero rows when unset; the skill's
-  `UNION ALL` shape plans against a stub `list_view_sets`-like table (or a `VALUES` stand-in) to
-  pin the `Utf8` type compatibility; passing an argument is an error.
+  deployment_notes()` returns one `body` row when set and zero rows when unset; passing an argument is an error.
+- `rust/public/tests/read_policy_threading_tests.rs` (reuses `start_server` with
+  `SettingsSource::with_overrides`): `do_get` on `SELECT * FROM deployment_notes()` returns one
+  row when set and zero rows when unset or blank; `client.prepare("SELECT * FROM
+  deployment_notes()")` succeeds; the exact SKILL.md combined query returns the `notes` row
+  first, followed by the `view_set` rows.
 - `SettingsPage.test.tsx`: a `markdown` entry renders the preview; editing it opens a textarea
   and `setSetting` is called with the typed string.
 - Existing skill-sync test covers the SKILL.md copy.
 
 ## Manual Verification
 
-Wiring into flight-sql (no unit test builds a full `FlightSqlServiceImpl` session):
-
-1. `python3 local_test_env/ai_scripts/start_services.py --monolith`.
-2. `micromegas-query "SELECT * FROM deployment_notes()" --begin 1h` → `no data`.
-3. Set the notes in Admin → Settings (or `PUT /api/settings/deployment_notes` with a JSON
-   string), wait one cache TTL, rerun → one row with the text.
-4. Run the skill's combined query → a `notes` row followed by `view_set` rows.
+Short smoke check: start `python3 local_test_env/ai_scripts/start_services.py --monolith`
+(runs with `--disable-auth`, where `/api/settings` returns 503, so the Admin page needs OIDC
+configured), set the value with a direct `INSERT INTO settings (key, value, updated_at,
+updated_by) VALUES ('deployment_notes', '"hello"', now(), 'manual') ON CONFLICT (key) DO UPDATE
+SET value = EXCLUDED.value`, wait one cache TTL, and run the skill's combined query.
