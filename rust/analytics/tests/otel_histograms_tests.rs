@@ -302,6 +302,24 @@ async fn unrecorded_and_untimed_points_produce_no_rows() {
 }
 
 #[tokio::test]
+async fn exponential_points_with_out_of_range_scale_produce_no_rows() {
+    let too_fine = ExponentialHistogramDataPoint {
+        scale: 21,
+        ..exp_point(1_000)
+    };
+    let too_coarse = ExponentialHistogramDataPoint {
+        scale: -11,
+        ..exp_point(1_000)
+    };
+    let batch = process(resource_metrics(vec![exp_metric(
+        "b",
+        vec![too_fine, too_coarse],
+    )]))
+    .await;
+    assert!(batch.is_none());
+}
+
+#[tokio::test]
 async fn block_without_histograms_produces_no_row_set() {
     let gauge = metric(
         "g",

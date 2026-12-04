@@ -174,8 +174,8 @@ impl<'a> Reader<'a> {
 }
 
 /// Valid range of the OTLP exponential histogram scale.
-const MIN_EXP_SCALE: i32 = -10;
-const MAX_EXP_SCALE: i32 = 20;
+pub const MIN_EXP_SCALE: i32 = -10;
+pub const MAX_EXP_SCALE: i32 = 20;
 
 fn exp_bounds(scale: i32, index: i64) -> f64 {
     (index as f64 * (-f64::from(scale)).exp2()).exp2()

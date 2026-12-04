@@ -22,7 +22,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{Float64Type, Int32Type, TimestampNanosecondType, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use micromegas_datafusion_extensions::histogram::otel_codec::{
-    ExpBuckets, OtelBuckets, OtelHistogram,
+    ExpBuckets, MAX_EXP_SCALE, MIN_EXP_SCALE, OtelBuckets, OtelHistogram,
 };
 use micromegas_telemetry::blob_storage::BlobStorage;
 use micromegas_tracing::prelude::*;
@@ -63,9 +63,12 @@ fn exp_buckets(b: Option<&Buckets>) -> ExpBuckets {
     .unwrap_or_default()
 }
 
-/// Converts an ExponentialHistogram data point.
-pub fn otel_histogram_from_exp_point(dp: &ExponentialHistogramDataPoint) -> OtelHistogram {
-    OtelHistogram {
+/// Converts an ExponentialHistogram data point; `None` if its scale is not decodable.
+pub fn otel_histogram_from_exp_point(dp: &ExponentialHistogramDataPoint) -> Option<OtelHistogram> {
+    if !(MIN_EXP_SCALE..=MAX_EXP_SCALE).contains(&dp.scale) {
+        return None;
+    }
+    Some(OtelHistogram {
         count: dp.count,
         sum: dp.sum,
         min: dp.min,
@@ -77,7 +80,7 @@ pub fn otel_histogram_from_exp_point(dp: &ExponentialHistogramDataPoint) -> Otel
             positive: exp_buckets(dp.positive.as_ref()),
             negative: exp_buckets(dp.negative.as_ref()),
         },
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -154,6 +157,13 @@ impl BlockProcessor for OtelHistogramsBlockProcessor {
                             if is_no_recorded_value(dp.flags, name) {
                                 continue;
                             }
+                            let Some(histogram) = otel_histogram_from_exp_point(dp) else {
+                                debug!(
+                                    "OTel histogram data point dropped (scale {} out of range): name={name}",
+                                    dp.scale
+                                );
+                                continue;
+                            };
                             builder.append(RowInputs {
                                 scope_name: &scope_name,
                                 metric_name: name,
@@ -162,7 +172,7 @@ impl BlockProcessor for OtelHistogramsBlockProcessor {
                                 time_unix_nano: dp.time_unix_nano,
                                 start_time_unix_nano: dp.start_time_unix_nano,
                                 attributes: &dp.attributes,
-                                histogram: &otel_histogram_from_exp_point(dp),
+                                histogram: &histogram,
                             })?;
                         }
                     }

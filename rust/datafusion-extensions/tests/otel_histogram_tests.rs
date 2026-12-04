@@ -682,11 +682,16 @@ fn merge_exponential_far_apart_high_scale_values_stays_within_cap() {
 fn merge_exponential_extreme_offsets_do_not_panic() {
     let a = exponential(0, 0, 0.0, (i32::MIN, &[1]), (i32::MAX, &[1]));
     let b = exponential(0, 0, 0.0, (i32::MAX, &[1]), (i32::MIN, &[1]));
+    assert!(merge(&a, &b).is_err());
+}
+
+#[test]
+fn merge_exponential_never_goes_below_decodable_scale() {
+    let a = exponential(0, 0, 0.0, (-1000, &[1]), (0, &[]));
+    let b = exponential(0, 0, 0.0, (1000, &[1]), (0, &[]));
     let m = merge(&a, &b).expect("merge");
-    let (_, _, positive, negative) = exp_parts(&m);
-    assert!(positive.counts.len() <= 160);
-    assert!(negative.counts.len() <= 160);
-    assert_eq!(m.count, 4);
+    let decoded = OtelHistogram::decode(&m.encode()).expect("merged blob decodes");
+    assert_eq!(decoded.count, 2);
 }
 
 #[test]

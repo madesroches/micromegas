@@ -1,5 +1,5 @@
 //! Merging of encoded OTel histograms, used by `sum_histograms`.
-use super::otel_codec::{ExpBuckets, OtelBuckets, OtelHistogram, decode_column};
+use super::otel_codec::{ExpBuckets, MIN_EXP_SCALE, OtelBuckets, OtelHistogram, decode_column};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Accumulator;
@@ -138,6 +138,11 @@ fn merge_exponential(a: &OtelHistogram, b: &OtelHistogram) -> Result<OtelBuckets
     while merged_span((pos_a, *scale_a), (pos_b, *scale_b), scale) > cap
         || merged_span((neg_a, *scale_a), (neg_b, *scale_b), scale) > cap
     {
+        // Below the decodable floor the blob would be rejected on read; forged offsets can still
+        // span too much there, so fail instead of allocating.
+        if scale <= MIN_EXP_SCALE {
+            return exec_err("merged exponential buckets exceed the bucket limit");
+        }
         scale -= 1;
     }
     let shift = |from: i32| shift_between(from, scale);
