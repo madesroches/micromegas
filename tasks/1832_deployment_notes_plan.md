@@ -69,7 +69,8 @@ New file `rust/public/src/servers/deployment_notes_table_function.rs` (in the `m
 crate, next to its only caller):
 
 - `DeploymentNotesTableFunction { settings: Arc<SettingsSource> }` implementing
-  `TableFunctionImpl`; rejects any argument.
+  `TableFunctionImpl`; a non-empty argument list returns
+  `plan_err!("deployment_notes() takes no arguments")`.
 - Its provider's schema: one column `body: Utf8`, non-nullable.
 - `scan` awaits `settings.deployment_notes()`; `Some(text)` → one row, `None` → zero rows. A
   settings load error is returned as a `DataFusionError::External` (the query fails; it never
@@ -78,9 +79,6 @@ crate, next to its only caller):
   called by `FlightSqlServiceImpl` right after both `make_session_context` calls, so execution
   and prepared-statement planning see the same function. Registered for every caller, not
   admin-gated (the notes are meant for everyone who can query).
-
-Not routed through `SessionConfigurator`: that seam is also used for materialization sessions,
-where the function has no purpose.
 
 ### Admin page
 
@@ -92,7 +90,10 @@ where the function has no purpose.
     rendering).
   - `EditDialog`: a `markdownText` state and a monospace `<textarea>` (~16 rows) for the
     `markdown` kind; the dialog widens (`max-w-3xl` instead of `max-w-md`) for this kind only.
-    Always valid input.
+    Always valid input. `pendingValue()` (~:195-203) needs an explicit
+    `if (entry.kind === 'markdown') return markdownText` branch ahead of the name-list
+    fall-through (which would return `names`), and the `useEffect` initializer (~:157-183) needs
+    `setMarkdownText(entry.kind === 'markdown' ? (current as string) : '')`.
 
 ### Skill
 
@@ -118,7 +119,8 @@ In the canonical `SKILL.md`:
 1. `rust/public/src/settings.rs`: `DEPLOYMENT_NOTES`, `SettingKind::Markdown`, registry entry,
    `DbOverrides` field + `from_rows` + `stored_keys`, `SettingsSource::deployment_notes`.
 2. `rust/public/src/servers/deployment_notes_table_function.rs` + `pub mod` in
-   `rust/public/src/servers/mod.rs`.
+   `rust/public/src/servers/mod.rs`, with a `///` doc line above the `pub mod` (every module
+   there has one).
 3. `rust/public/src/servers/flight_sql_service_impl.rs`: call `register_deployment_notes` after
    both `make_session_context` calls. Update the `with_isolation_config` doc comment in
    `rust/public/src/servers/flight_sql_server.rs` (~:188-192): a pinned settings source also
@@ -155,15 +157,18 @@ In the canonical `SKILL.md`:
 - `~/.micromegas/query-notes.md` is kept as a personal, tighten-only overlay rather than
   dropped, so existing users' files keep working while deployment facts move to the setting.
 - Stored as a setting rather than a new table.
-- Registered from `FlightSqlServiceImpl`, not `register_lakehouse_functions`.
+- Registered from `FlightSqlServiceImpl`, not `register_lakehouse_functions` or
+  `SessionConfigurator` (which also serves materialization sessions).
 - Plain textarea, no markdown editor dependency.
 
 ## Documentation
 
-- `mkdocs/docs/admin/authorization.md` `## Settings`: list `deployment_notes` among the settings
-  with no environment variable (reverts to empty on reset).
-- `mkdocs/docs/admin/web-app.md` `## Settings`: add `deployment_notes` to the list and "a
-  multi-line text editor" to the dialog kinds.
+- `mkdocs/docs/admin/authorization.md` `## Settings`: add `deployment_notes` to both lists of
+  no-env-var settings (~:35 "can be changed at runtime" and ~:47 "revert to no overrides"),
+  wording its reset as "reverts to empty notes".
+- `mkdocs/docs/admin/web-app.md` `## Settings`: add `deployment_notes` to both the key list
+  (~:136-137) and the Reset sentence (~:142-143), wording its reset as "reverts to empty
+  notes"; add "a multi-line text editor" to the dialog kinds.
 - `mkdocs/docs/admin/functions-reference.md`: a `deployment_notes()` section (caller-scoped
   note like `list_audience_grants()`: available to every caller; one `body` column; no row when
   unset; refresh latency of one settings cache TTL).
@@ -185,8 +190,7 @@ All no-DB unit tests:
   `register_deployment_notes` over `SettingsSource::with_overrides`; `SELECT * FROM
   deployment_notes()` returns one `body` row when set and zero rows when unset; passing an argument is an error.
 - `rust/public/tests/read_policy_threading_tests.rs` (reuses `start_server` with
-  `SettingsSource::with_overrides`): `do_get` on `SELECT * FROM deployment_notes()` returns one
-  row when set and zero rows when unset or blank; `client.prepare("SELECT * FROM
+  `SettingsSource::with_overrides`): `client.prepare("SELECT * FROM
   deployment_notes()")` succeeds; the exact SKILL.md combined query returns the `notes` row
   first, followed by the `view_set` rows.
 - `SettingsPage.test.tsx`: a `markdown` entry renders the preview; editing it opens a textarea
@@ -200,3 +204,10 @@ Short smoke check: start `python3 local_test_env/ai_scripts/start_services.py --
 configured), set the value with a direct `INSERT INTO settings (key, value, updated_at,
 updated_by) VALUES ('deployment_notes', '"hello"', now(), 'manual') ON CONFLICT (key) DO UPDATE
 SET value = EXCLUDED.value`, wait one cache TTL, and run the skill's combined query.
+
+## Open Questions
+
+- When the server-side deployment notes and a view's `description` conflict (e.g. the notes allow
+  a wider time window than the description), which wins: may the notes override a description, or
+  does the stricter always win? The plan gives both the same binding authority, so the code
+  cannot settle it.
