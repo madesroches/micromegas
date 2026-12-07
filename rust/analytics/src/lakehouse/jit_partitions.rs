@@ -672,18 +672,18 @@ async fn fetch_stream_metadata_map(
     Ok(map)
 }
 
-/// Brings the process's `blocks` instance up to date and returns its partitions over the
-/// returned range, whose lower bound is `query_range.begin` aligned down to `rung`.
+/// Brings the process's `blocks` instance up to date and returns the range over which its
+/// partitions are read, whose lower bound is `query_range.begin` aligned down to `rung`.
 ///
 /// The bound is aligned because the generators align `min_insert` outward to their rung and the
 /// later passes filter only by identity and `insert_time`, so blocks in
 /// `[aligned begin, query_range.begin)` must be in the instance too.
-async fn instance_partitions(
+pub async fn refresh_process_blocks(
     lakehouse: &Arc<LakehouseContext>,
     blocks: &ProcessBlocksView,
     query_range: &TimeRange,
     rung: TimeDelta,
-) -> Result<(TimeRange, PartitionCache)> {
+) -> Result<TimeRange> {
     let begin = query_range.begin.duration_trunc(rung)?;
     blocks
         .jit_update(
@@ -692,7 +692,16 @@ async fn instance_partitions(
         )
         .await
         .with_context(|| "updating the process blocks instance")?;
-    let range = TimeRange::new(begin, query_range.end.max(Utc::now()));
+    Ok(TimeRange::new(begin, query_range.end.max(Utc::now())))
+}
+
+async fn instance_partitions(
+    lakehouse: &Arc<LakehouseContext>,
+    blocks: &ProcessBlocksView,
+    query_range: &TimeRange,
+    rung: TimeDelta,
+) -> Result<PartitionCache> {
+    let range = refresh_process_blocks(lakehouse, blocks, query_range, rung).await?;
     let partitions = PartitionCache::fetch_overlapping_insert_range_for_view(
         &lakehouse.lake().db_pool,
         blocks.get_view_set_name(),
@@ -706,7 +715,7 @@ async fn instance_partitions(
         &blocks.get_file_schema_hash(),
         range,
     );
-    Ok((range, partitions))
+    Ok(partitions)
 }
 
 async fn get_insert_time_range(
@@ -826,7 +835,7 @@ pub async fn generate_stream_jit_partitions(
     let BucketSizing::Fixed(slice) = config.bucket_sizing else {
         anyhow::bail!("generate_stream_jit_partitions requires BucketSizing::Fixed");
     };
-    let (_, instance) = instance_partitions(&lakehouse, blocks, query_time_range, slice).await?;
+    let instance = instance_partitions(&lakehouse, blocks, query_time_range, slice).await?;
     let insert_time_range = get_insert_time_range(
         lakehouse.clone(),
         blocks,
@@ -947,7 +956,7 @@ pub async fn generate_process_jit_partitions(
     stream_tag: &str,
 ) -> Result<Vec<JitBucket>> {
     let (rung, finest) = config.rungs(query_time_range);
-    let (_, partitions) = instance_partitions(&lakehouse, blocks, query_time_range, rung).await?;
+    let partitions = instance_partitions(&lakehouse, blocks, query_time_range, rung).await?;
 
     let process_id = &process.process_id;
     let begin_range_iso = query_time_range.begin.to_rfc3339();
