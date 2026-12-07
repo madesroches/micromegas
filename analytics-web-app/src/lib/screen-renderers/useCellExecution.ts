@@ -16,10 +16,16 @@ export interface NotebookQueryEngine {
   reset(): void
 }
 
+/** Values fixed for a whole run so every cell of that run sees the same admin mode and time window. */
+interface RunOptions {
+  adminMode: boolean
+  globalTimeRange: { begin: string; end: string }
+}
+
 interface UseCellExecutionParams {
   /** Cell configurations from notebook config */
   cells: CellConfig[]
-  /** Raw time range (relative strings like "now-1h") resolved fresh at execution time */
+  /** Raw time range (relative strings like "now-1h") resolved once per run */
   rawTimeRange: { from: string; to: string }
   /** Ref for synchronous access to variable values during execution */
   variableValuesRef: React.MutableRefObject<Record<string, VariableValue>>
@@ -159,7 +165,7 @@ export function useCellExecution({
 
   // Execute a single cell without touching the run generation (used by the sequential loop)
   const runCell = useCallback(
-    async (cellIndex: number, runAdminMode: boolean = adminModeRef.current): Promise<boolean> => {
+    async (cellIndex: number, run: RunOptions): Promise<boolean> => {
       const cell = cells[cellIndex]
       if (!cell) return false
 
@@ -249,9 +255,6 @@ export function useCellExecution({
 
       const startTime = performance.now()
 
-      // Resolve relative time range to absolute times fresh at execution time
-      const globalTimeRange = getTimeRangeForApi(rawTimeRange.from, rawTimeRange.to)
-
       // Create new abort controller for this execution
       abortControllerRef.current?.abort()
       const controller = new AbortController()
@@ -266,12 +269,12 @@ export function useCellExecution({
 
       try {
         // Resolve the cell's effective time range (per-cell override, falling back to
-        // the global range). Shadows `globalTimeRange` under the original `timeRange`
+        // the global range). Shadows `run.globalTimeRange` under the original `timeRange`
         // name so `runQuery`/`runQueryAs`/`executeSql` (params.begin/end) and
         // `context.timeRange` ($from/$to macro substitution) both pick it up.
         const timeRange = resolveQueryTimeRange(cell, {
           variables: availableVariables,
-          timeRange: globalTimeRange,
+          timeRange: run.globalTimeRange,
           cellResults: availableCellResults,
           cellSelections: availableCellSelections,
           cellDataSource,
@@ -304,7 +307,7 @@ export function useCellExecution({
                   dataSource: cellDataSource,
                   notebook: notebookName,
                   cell: cell.name,
-                  adminMode: runAdminMode,
+                  adminMode: run.adminMode,
                 },
                 controller.signal,
                 reportProgress,
@@ -317,7 +320,7 @@ export function useCellExecution({
                 dataSource: cellDataSource,
                 notebookName,
                 cellName: cell.name,
-                adminMode: runAdminMode,
+                adminMode: run.adminMode,
               })
             }
           },
@@ -344,7 +347,7 @@ export function useCellExecution({
                   dataSource: resolvedDs,
                   notebook: notebookName,
                   cell: cell.name,
-                  adminMode: runAdminMode,
+                  adminMode: run.adminMode,
                 },
                 controller.signal,
                 reportProgress,
@@ -356,7 +359,7 @@ export function useCellExecution({
                 dataSource: resolvedDs,
                 notebookName,
                 cellName: cell.name,
-                adminMode: runAdminMode,
+                adminMode: run.adminMode,
               })
             }
           },
@@ -394,7 +397,7 @@ export function useCellExecution({
         return false
       }
     },
-    [cells, rawTimeRange, variableValuesRef, viewerRef, adminModeRef, setVariableValue, dataSource, engine, notebookName, completeCellExecution]
+    [cells, variableValuesRef, viewerRef, setVariableValue, dataSource, engine, notebookName, completeCellExecution]
   )
 
   // A direct run supersedes any in-flight sequential loop
@@ -404,9 +407,12 @@ export function useCellExecution({
       const name = cells[cellIndex]?.name
       markLoadingCancelled(name)
       abortControllerRef.current?.abort()
-      return runCell(cellIndex)
+      return runCell(cellIndex, {
+        adminMode: adminModeRef.current,
+        globalTimeRange: getTimeRangeForApi(rawTimeRange.from, rawTimeRange.to),
+      })
     },
-    [cells, runCell, markLoadingCancelled]
+    [cells, runCell, markLoadingCancelled, adminModeRef, rawTimeRange]
   )
 
   const cancelExecution = useCallback(() => {
@@ -419,8 +425,12 @@ export function useCellExecution({
   const executeFromCell = useCallback(
     async (startIndex: number) => {
       const generation = ++runGenerationRef.current
-      // Fixed for the whole run so toggling admin mode mid-run cannot send later cells to the admin endpoint
-      const runAdminMode = adminModeRef.current
+      // Fixed for the whole run so toggling admin mode mid-run cannot send later cells to the admin endpoint,
+      // and so every cell sees the same `now` rather than drifting as earlier cells execute
+      const run: RunOptions = {
+        adminMode: adminModeRef.current,
+        globalTimeRange: getTimeRangeForApi(rawTimeRange.from, rawTimeRange.to),
+      }
       markLoadingCancelled()
       abortControllerRef.current?.abort()
       // Reset WASM engine when re-executing from the top
@@ -452,7 +462,7 @@ export function useCellExecution({
       })
       for (let i = startIndex; i < cells.length; i++) {
         if (runGenerationRef.current !== generation) break
-        const success = await runCell(i, runAdminMode)
+        const success = await runCell(i, run)
         // Cancelled or superseded: an aborted cell is not a failure
         if (runGenerationRef.current !== generation) break
         if (!success) {
@@ -478,7 +488,7 @@ export function useCellExecution({
         }
       }
     },
-    [cells, runCell, engine, markLoadingCancelled, adminModeRef]
+    [cells, runCell, engine, markLoadingCancelled, adminModeRef, rawTimeRange]
   )
 
   // Execute all cells once the WASM engine is ready. Waiting for the engine

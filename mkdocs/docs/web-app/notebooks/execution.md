@@ -65,7 +65,7 @@ The time range controls which time window is queried. It is managed at the page 
 
 ### Relative vs. Absolute
 
-- **Relative**: `now-5m`, `now-1h`, `now-7d` — evaluated fresh at each execution, so results always reflect the latest data.
+- **Relative**: `now-5m`, `now-1h`, `now-7d` — evaluated at each execution, so results always reflect the latest data. The notebook's global range is resolved once per run and shared by every cell that doesn't override it, so all cells of a run query the same window and `$from`/`$to` agree. A cell's own relative override is resolved when that cell runs.
 - **Absolute**: specific ISO 8601 timestamps — fixed time window that doesn't change on re-execution.
 
 ### Implicit Time Filtering
