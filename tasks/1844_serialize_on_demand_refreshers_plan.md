@@ -1,6 +1,8 @@
 # Serialize On-Demand Refreshers Before the Extract Plan
 
 **Issue**: https://github.com/madesroches/micromegas/issues/1844
+**Follow-up**: https://github.com/madesroches/micromegas/issues/1850 (the same lock for InsertTime
+JIT views, per bucket)
 
 ## Overview
 
@@ -67,8 +69,10 @@ forever. So the refresh lock gets its own key space:
 
 ### 2. Try-lock with backoff, holding no connection while waiting
 
-New `pub async fn acquire_refresh_lock(pool, view_meta, range) -> Result<RefreshLock>` in
-`write_partition.rs`:
+New `pub async fn acquire_refresh_lock(pool, key: i64) -> Result<RefreshLock>` in
+`write_partition.rs`. It takes a ready-made key, not a unit, so #1850 can lock InsertTime JIT
+buckets with the same helper. The on-demand caller passes
+`partition_lock_key(LockPurpose::OnDemandRefresh, view, instance, unit.range.begin, unit.range.end)`.
 
 ```
 attempt = 0
@@ -120,7 +124,7 @@ loop {
 New `async fn write_unit_locked(...) -> Result<LockedOutcome>` in `on_demand_jit.rs`, used both by
 the main loop and by `resolve_conflict`'s `Stale` branch:
 
-1. `acquire_refresh_lock(pool, view_meta, unit.range)`.
+1. `acquire_refresh_lock(pool, partition_lock_key(LockPurpose::OnDemandRefresh, …, unit.range))`.
 2. Re-settle the unit under the lock: `settle_units(pool, view_meta, &[pseudo_bucket], unit.range)`,
    the same call `resolve_conflict` makes today (factor out the pseudo-bucket construction).
 3. `decide_locked(unit, &grown_units, &new_rows, &seen_rows, file_schema_hash, probed_count, fresh_after) -> LockedDecision`,
@@ -241,6 +245,14 @@ queries per replica.
   limit has to fit under the server's `max_connections`, which is 100 by default.
 - No live-DB test: this is wasted work with correct results, not a bug witnessed in the wild
   (repo `CLAUDE.md`). Cross-session locking and cancellation are checked by hand.
+- Keep the insert-time advisory lock. For on-demand refreshers it is redundant, since they insert
+  exactly the range they locked. But `insert_partition` is shared with the daemon, the JIT views,
+  merges and promotion, which take no refresh lock and rely on it to replace each other instead of
+  failing with `PartitionOverlapConflict`. It can only go once every writer takes a build lock.
+- The pre-extract lock covers on-demand views only. InsertTime JIT views (`measures`,
+  `log_entries`, …) carry most per-process traffic and duplicate their own extract the same way.
+  #1850 tracks that, locking per bucket and reusing `acquire_refresh_lock`. EventTime JIT views,
+  the daemon and merges are left unchanged until a measurement shows duplicate work there.
 - Promotion (`promote_closed_buckets`) stays outside the refresh lock. It merges covered rows
   through the insert lock, and duplicate promotions are not what this issue measured.
 
