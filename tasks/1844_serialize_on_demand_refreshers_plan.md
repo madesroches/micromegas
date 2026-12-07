@@ -240,6 +240,9 @@ queries per replica.
   documenting a server requirement.
 - Make the analytics pool size an env knob (default 32) rather than a constant: replicas × the
   limit has to fit under the server's `max_connections`, which is 100 by default.
+- Read the analytics pool size from the `MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS` env var, not from the
+  `settings` table (`rust/public/src/settings.rs`): the pool is built before any setting can be
+  read, and sqlx fixes its size at construction.
 - No live-DB test: this is wasted work with correct results, not a bug witnessed in the wild
   (repo `CLAUDE.md`). Cross-session locking and cancellation are checked by hand.
 - Keep the insert-time advisory lock. For on-demand refreshers it is redundant, since they insert
