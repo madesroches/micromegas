@@ -64,8 +64,6 @@ forever. So the refresh lock gets its own key space:
   `fn partition_lock_key(purpose: LockPurpose, view_set_name, view_instance_id, begin, end) -> i64`
   with `enum LockPurpose { Insert, OnDemandRefresh }`. `purpose` is hashed first. Make it `pub` so
   the tests can check that the two keys differ.
-- The insert lock is unchanged: it still serializes every writer of the exact range, including
-  promotion and the daemon.
 
 ### 2. Try-lock with backoff, holding no connection while waiting
 
@@ -105,19 +103,19 @@ loop {
 - `PartitionFreshnessRow` gains `pub updated: DateTime<Utc>`, and `fetch_freshness_candidates`
   selects it. The compiler lists every construction site that needs updating, in code and tests.
 - `judge_unit` gains `fresh_after: DateTime<Utc>`. A unit whose rows all have the current schema
-  is `Covered` when the counts match, **or** when every one of its rows has
-  `updated >= fresh_after`. Callers pass `Utc::now() - FRESHNESS_WINDOW` (1 s), taken right before
+  is `Covered` when the counts match, **or** when its rows tile `unit.range` and every one of them
+  has `updated >= fresh_after`. Tiling means that, sorted by begin, the rows are contiguous, the first
+  begins at `unit.range.begin` and the last ends at `unit.range.end`. A partition's insert range
+  equals its spec range, so this is checkable from the rows. Without it, a few finer partitions
+  written by a concurrent shorter query (another rung, another lock key) would look covered. Callers pass `Utc::now() - FRESHNESS_WINDOW` (1 s), taken right before
   the probe. This rule is checked for every unit, with or without the lock. It ends the open-edge
   residual of the fan-out: other processes' global `blocks` partitions land about every second,
   so the count moves even when this process added nothing.
 - New `pub fn rewritten_since(unit: &Unit, rows: &[PartitionFreshnessRow], seen: &[PartitionFreshnessRow], file_schema_hash) -> bool`.
-  It is true when the unit has rows, all of them have the current schema, and none of them is in
-  `seen`, compared by `(begin_insert_time, end_insert_time, updated)`. `seen` holds the unit's
+  It is true when the unit's rows tile `unit.range` (as above), all of them have the current
+  schema, and none of them is in `seen`, compared by `(begin_insert_time, end_insert_time, updated)`. `seen` holds the unit's
   rows at probe time. A rewrite of the unit retires every row inside it, so this means another
-  writer rewrote the whole unit after this refresher probed it. No clock is involved, so it does
-  not depend on how long the waiter took to notice the commit. The 1 s window alone would miss
-  that once the backoff reaches its 2 s cap. It also covers a `Replace`, whose leaves are stamped
-  as each file is written, possibly several seconds apart.
+  writer rewrote the whole unit after this refresher probed it.
 
 ### 4. One locked write path for each stale unit
 
@@ -146,8 +144,7 @@ holding any lock. Holding a lock across `snapshot_sources` would let a refresh o
 wait while holding this view's lock. The refresh graph is acyclic, so that can't deadlock, but it
 would make every waiter on this unit wait for the source refresh too. Its `Stale` branch then
 calls `write_unit_locked` on the grown unit, and a second `Grown` or `Conflict` is an error, the
-same as the second conflict today. `resolve_conflict` stays: a lock on an exact range does not
-serialize partially overlapping units (another query's rung, another `now` at the open edge).
+same as the second conflict today.
 
 A unit that went through `write_unit_locked` keeps its `Stale` verdict for `promotion_targets`,
 as written units do today, so promotion never uses the start-of-refresh row indices of a unit that
@@ -160,12 +157,13 @@ need others, so the default of 10 starves under the observed peak of 7 concurren
 queries per replica.
 
 - `connect_to_data_lake` and `connect_to_remote_data_lake` gain a `max_connections: u32`
-  parameter. Every call site has to choose a value, which the compiler enforces. Ingestion, the
+  parameter. Every call site has to choose a value, which the compiler enforces. Ingestion (`telemetry-ingestion-srv`), the
   maintenance daemon and the tests pass `DEFAULT_DB_MAX_CONNECTIONS = 10` (sqlx's current default,
   so nothing changes for them).
 - `LakehouseContext::from_env` gains the same parameter. flight-sql-srv
-  (`flight_sql_server.rs:271`) and the monolith (`monolith/src/main.rs:198`) pass
-  `analytics_db_max_connections()`. It reads `MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS` and
+  (`flight_sql_server.rs:271`) passes `analytics_db_max_connections()`. The monolith, which calls
+  `connect_to_remote_data_lake` then `LakehouseContext::from_connection`, passes it to
+  `connect_to_remote_data_lake`, and its one pool serves all roles. It reads `MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS` and
   defaults to 32, following the `MICROMEGAS_METADATA_CACHE_MB` pattern (warn and use the default
   on a bad value). The shared `pool_options` stays unchanged, because ingestion replicas also use
   it and a larger value there would multiply across them.
@@ -182,9 +180,7 @@ queries per replica.
    `resolve_conflict`. Add the `concurrent_covered` outcome.
 4. Pool size: `max_connections` on `connect_to_data_lake`, `connect_to_remote_data_lake` and
    `LakehouseContext::from_env`, `analytics_db_max_connections()`, and every call site.
-5. Update the docs and the doc comment of `generate_thread_spans_with_writer`
-   (`perfetto_trace_execution_plan.rs`, around l. 404). It describes a per-instance JIT lock that
-   doesn't exist, so it should now point at the refresh lock.
+5. Update the docs.
 6. Add a `CHANGELOG.md` entry under Unreleased.
 
 ## Files to Modify
@@ -194,14 +190,15 @@ queries per replica.
 - `rust/analytics/src/lakehouse/jit_partitions.rs`
 - `rust/analytics/src/lakehouse/on_demand_jit.rs`
 - `rust/analytics/src/lakehouse/lakehouse_context.rs`
-- `rust/analytics/src/lakehouse/perfetto_trace_execution_plan.rs` (doc comment)
 - `rust/ingestion/src/data_lake_connection.rs`, `rust/ingestion/src/remote_data_lake.rs`,
   `rust/ingestion/src/web_ingestion_service.rs`
 - `rust/public/src/servers/flight_sql_server.rs`, `rust/monolith/src/main.rs`,
-  `rust/telemetry-maintenance-srv/src/main.rs`
+  `rust/telemetry-maintenance-srv/src/main.rs`, `rust/telemetry-ingestion-srv/src/main.rs`
+  (passes `DEFAULT_DB_MAX_CONNECTIONS`)
 - Tests that build `PartitionFreshnessRow` or call `connect_to_data_lake`: `analytics/tests/*`,
   `ingestion/tests/*`, `public/tests/*`
-- `mkdocs/docs/admin/materialized-views.md`, `CHANGELOG.md`
+- `mkdocs/docs/admin/materialized-views.md`, `mkdocs/docs/admin/flight-sql.md`,
+  `mkdocs/docs/admin/monolith.md`, `CHANGELOG.md`
 
 ## Trade-offs
 
@@ -266,6 +263,8 @@ queries per replica.
     analytics pool defaults to 32 connections per flight-sql-srv or monolith process
     (`MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS`), and replicas × that value plus ingestion and
     maintenance must fit under the server's `max_connections`.
+- `mkdocs/docs/admin/flight-sql.md` and `mkdocs/docs/admin/monolith.md`: add
+  `MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS` (default 32) to the env-var tables.
 - `CHANGELOG.md`: the behavior change, the new env var, the new
   `on_demand_jit{outcome="concurrent_covered"}` outcome, and no SQL changes. **Minor breaking
   change:** `connect_to_data_lake`, `connect_to_remote_data_lake` and `LakehouseContext::from_env`
@@ -279,9 +278,11 @@ No-DB unit tests, under `rust/analytics/tests/`:
 - `on_demand_jit_tests.rs`
   - `judge_unit`: count mismatch with every row at or after `fresh_after` → `Covered`; one row
     before it → `Stale`; recent rows under an old schema → `Stale`; a unit with no rows → `Stale`;
-    the existing count-match cases are unchanged.
+    a count mismatch with recent rows that do not tile `unit.range` (gap, short start or end) →
+    `Stale`; the existing count-match cases are unchanged.
   - `rewritten_since`: every row new → true; one row also in `seen` → false; no rows → false; a
-    new row under an old schema → false; same range but different `updated` → counts as new.
+    new row under an old schema → false; same range but different `updated` → counts as new; new rows covering only part of the unit,
+    with empty `seen` → false.
   - `decide_locked`: a grown unit → `Grown`; a rewritten unit → `Covered`, even when counts
     differ and `updated` is older than the window; unchanged rows with a matching count →
     `Covered`; unchanged rows with a mismatched count → `Write`.
@@ -303,15 +304,18 @@ on Postgres, so the repo rule keeps them out of automated tests.
 3. Fire 8 concurrent `micromegas-query "SELECT count(*) FROM view_instance('blocks', '<pid>')" --begin 1h`
    calls from a Python script, using thread-pool workers. Expected: in `/tmp/analytics.log`, one
    `[PARTITION_WRITE_START] view=blocks/<pid>` per unit, not one per query. The
-   `on_demand_jit{outcome="concurrent_covered"}` counter rises by about 7 per unit.
+   `on_demand_jit{outcome="concurrent_covered"}` counter rises by about 7 per unit. Read it with
+   `SELECT time, value, properties FROM view_instance('measures', '<flight-sql-srv pid>') WHERE name = 'on_demand_jit'`,
+   filtering on the `outcome` property.
 4. While step 3 runs, in `psql`: `SELECT state, count(*) FROM pg_stat_activity GROUP BY state;`.
    Expected: `idle in transaction` stays at about the number of distinct units being extracted,
    not the number of queries.
 5. Open a Perfetto trace of that process, or run `process_spans` over it. Expected: the open-edge
    minute of `blocks/<pid>` is written once, not once per thread.
 6. Start a cold 7-day query of `view_instance('blocks', '<other pid>')` and cancel it with
-   Ctrl-C during the extract. Expected: `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory';`
-   drops back to 0 within a second, and a new query on the same instance starts its extract
+   Ctrl-C during the extract. Expected: no `idle in transaction` session remains for it in
+   `pg_stat_activity` within a second (ingestion and the daemon also take advisory locks, so a
+   total `pg_locks` count is not 0), and a new query on the same instance starts its extract
    immediately.
 
 ## Open Questions
