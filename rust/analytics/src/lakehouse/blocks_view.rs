@@ -32,7 +32,7 @@ lazy_static::lazy_static! {
 
 /// The single sort guarantee this view ever records or declares -- see the plan's Trade-offs
 /// section for why `block_id` is deliberately not part of it.
-fn insert_time_sort_order() -> Vec<String> {
+pub(crate) fn insert_time_sort_order() -> Vec<String> {
     vec![String::from("insert_time")]
 }
 
@@ -68,8 +68,82 @@ pub struct BlocksView {
     /// i.e. a legacy pre-v8 row) materializes under. Carried from
     /// `LakehouseContext::default_audience` by every constructor call.
     default_audience: Arc<str>,
+    mergers: BlocksMergers,
+}
+
+/// The ordered/plain merger pair every `blocks` view shares, and the rule that picks between them.
+#[derive(Debug)]
+pub(crate) struct BlocksMergers {
     ordered_merger: Arc<dyn PartitionMerger>,
     plain_merger: Arc<dyn PartitionMerger>,
+}
+
+impl BlocksMergers {
+    pub(crate) fn new(schema: Arc<Schema>) -> Self {
+        let empty_view_factory = Arc::new(ViewFactory::new(vec![]));
+        let ordered_merger: Arc<dyn PartitionMerger> = Arc::new(
+            QueryMerger::new(
+                empty_view_factory.clone(),
+                Arc::new(NoOpSessionConfigurator),
+                schema.clone(),
+                Arc::new(String::from("SELECT * FROM source ORDER BY insert_time;")),
+            )
+            .with_merge_scan_ordering(ScanOrdering::Concatenated {
+                columns: vec![ScanSortColumn {
+                    column: Arc::new(String::from("insert_time")),
+                    descending: false,
+                }],
+                bounds: OrderingBounds::InsertTime,
+            }),
+        );
+        let plain_merger: Arc<dyn PartitionMerger> = Arc::new(QueryMerger::new(
+            empty_view_factory,
+            Arc::new(NoOpSessionConfigurator),
+            schema,
+            Arc::new(String::from("SELECT * FROM source;")),
+        ));
+        Self {
+            ordered_merger,
+            plain_merger,
+        }
+    }
+
+    pub(crate) async fn merge(
+        &self,
+        lakehouse: Arc<LakehouseContext>,
+        partitions_to_merge: Arc<Vec<Partition>>,
+        partitions_all_views: Arc<PartitionCache>,
+        insert_range: TimeRange,
+    ) -> Result<MergeQueryResult> {
+        // An all-empty source scans as an EmptyExec, whose SortExec is never elided -- taking the
+        // ordered path there would trip the plan-shape check's memory-regression warning on every
+        // quiet-day retry. So the ordered path additionally requires at least one non-empty input.
+        let any_non_empty = partitions_to_merge.iter().any(|p| !p.is_empty());
+        let merger = if any_non_empty && all_inputs_ordered_or_empty(&partitions_to_merge) {
+            &self.ordered_merger
+        } else {
+            &self.plain_merger
+        };
+        merger
+            .execute_merge_query(
+                lakehouse,
+                partitions_to_merge,
+                partitions_all_views,
+                insert_range,
+            )
+            .await
+    }
+
+    pub(crate) fn merged_sort_order(
+        &self,
+        partitions_to_merge: &[Partition],
+    ) -> Option<Vec<String>> {
+        if all_inputs_ordered_or_empty(partitions_to_merge) {
+            Some(insert_time_sort_order())
+        } else {
+            None
+        }
+    }
 }
 
 impl BlocksView {
@@ -96,36 +170,13 @@ impl BlocksView {
          ;"#,
             audience_column = coalesced_audience_column("blocks", 3),
         ));
-        let empty_view_factory = Arc::new(ViewFactory::new(vec![]));
-        let schema = Arc::new(blocks_view_schema());
-        let ordered_merger: Arc<dyn PartitionMerger> = Arc::new(
-            QueryMerger::new(
-                empty_view_factory.clone(),
-                Arc::new(NoOpSessionConfigurator),
-                schema.clone(),
-                Arc::new(String::from("SELECT * FROM source ORDER BY insert_time;")),
-            )
-            .with_merge_scan_ordering(ScanOrdering::Concatenated {
-                columns: vec![ScanSortColumn {
-                    column: Arc::new(String::from("insert_time")),
-                    descending: false,
-                }],
-                bounds: OrderingBounds::InsertTime,
-            }),
-        );
-        let plain_merger: Arc<dyn PartitionMerger> = Arc::new(QueryMerger::new(
-            empty_view_factory,
-            Arc::new(NoOpSessionConfigurator),
-            schema,
-            Arc::new(String::from("SELECT * FROM source;")),
-        ));
+        let mergers = BlocksMergers::new(Arc::new(blocks_view_schema()));
         Ok(Self {
             view_set_name: Arc::new(String::from(VIEW_SET_NAME)),
             view_instance_id: Arc::new(String::from(VIEW_INSTANCE_ID)),
             data_sql,
             default_audience,
-            ordered_merger,
-            plain_merger,
+            mergers,
         })
     }
 }
@@ -236,17 +287,8 @@ impl View for BlocksView {
         partitions_all_views: Arc<PartitionCache>,
         insert_range: TimeRange,
     ) -> Result<MergeQueryResult> {
-        // An all-empty source scans as an EmptyExec, whose SortExec is never elided -- taking the
-        // ordered path there would trip the plan-shape check's memory-regression warning on every
-        // quiet-day retry. So the ordered path additionally requires at least one non-empty input.
-        let any_non_empty = partitions_to_merge.iter().any(|p| !p.is_empty());
-        let merger = if any_non_empty && all_inputs_ordered_or_empty(&partitions_to_merge) {
-            &self.ordered_merger
-        } else {
-            &self.plain_merger
-        };
-        merger
-            .execute_merge_query(
+        self.mergers
+            .merge(
                 lakehouse,
                 partitions_to_merge,
                 partitions_all_views,
@@ -263,11 +305,7 @@ impl View for BlocksView {
         &self,
         partitions_to_merge: &[Partition],
     ) -> Option<Vec<String>> {
-        if all_inputs_ordered_or_empty(partitions_to_merge) {
-            Some(insert_time_sort_order())
-        } else {
-            None
-        }
+        self.mergers.merged_sort_order(partitions_to_merge)
     }
 }
 

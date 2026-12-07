@@ -4,7 +4,7 @@ use super::{
     lakehouse_context::LakehouseContext,
     materialized_view::MaterializedView,
     merge::{MergeQueryResult, PartitionMerger, QueryMerger},
-    on_demand_jit::update_on_demand_view,
+    on_demand_jit::{SnapshotScope, update_on_demand_view},
     partition::Partition,
     partition_cache::{NullPartitionProvider, PartitionCache},
     partitioned_execution_plan::ScanOrdering,
@@ -353,6 +353,7 @@ impl View for SqlBatchView {
             Arc::new(self.clone()),
             &self.on_demand_sources,
             &self.extract_sources,
+            &SnapshotScope::AllViews,
             self.max_jit_src_bytes,
             query_range,
         )

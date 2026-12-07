@@ -5,6 +5,7 @@ use super::{
     process_streams::get_process_thread_list,
     query::SessionRange,
     session_configurator::NoOpSessionConfigurator,
+    thread_spans_view::refresh_thread_spans_blocks,
     view_factory::ViewFactory,
 };
 use crate::{dfext::expressions::exp_to_string, span_table::get_spans_schema};
@@ -300,6 +301,7 @@ impl ExecutionPlan for ProcessSpansExecutionPlan {
         let span_types = self.span_types;
         let query_range = self.query_range;
         let lakehouse = self.lakehouse.clone();
+        let process_uuid = self.process_uuid;
         let view_factory = self.view_factory.clone();
         let part_provider = self.part_provider.clone();
         // No witness ⇒ this plan never went through `scan` (see `Self::authorized`'s doc
@@ -319,7 +321,7 @@ impl ExecutionPlan for ProcessSpansExecutionPlan {
             // calls further down) -- if that process is readable, everything these statements
             // can reach is readable too. A deliberate deviation from naive scope inheritance.
             let ctx = super::query::make_session_context(
-                lakehouse,
+                lakehouse.clone(),
                 part_provider,
                 query_range,
                 view_factory,
@@ -338,6 +340,15 @@ impl ExecutionPlan for ProcessSpansExecutionPlan {
                     .map_err(|e| datafusion::error::DataFusionError::Internal(
                         format!("Failed to get thread list: {e}"),
                     ))?;
+
+                // An unbounded session has no range; `ThreadSpansView::jit_update` rejects it.
+                if let Some(range) = query_range.query_range().filter(|_| !threads.is_empty()) {
+                    refresh_thread_spans_blocks(&lakehouse, process_uuid, &range)
+                        .await
+                        .map_err(|e| datafusion::error::DataFusionError::Internal(
+                            format!("Failed to refresh process blocks: {e}"),
+                        ))?;
+                }
 
                 let max_concurrent = std::thread::available_parallelism()
                     .map(|n| n.get())

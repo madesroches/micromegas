@@ -31,6 +31,7 @@ use micromegas_analytics::lakehouse::partition_cache::PartitionCache;
 use micromegas_analytics::lakehouse::partition_source_data::{
     PartitionSourceBlock, SourceDataBlocksInMemory,
 };
+use micromegas_analytics::lakehouse::process_blocks_view::ProcessBlocksView;
 use micromegas_analytics::lakehouse::runtime::make_runtime_env;
 use micromegas_analytics::lakehouse::view::View;
 use micromegas_analytics::metadata::{StreamMetadata, find_process};
@@ -292,16 +293,20 @@ async fn generate_process_jit_partitions_batched_matches_fetch_and_group() -> Re
         ),
     );
 
+    let instance = ProcessBlocksView::new(process_meta.process_id);
+    instance
+        .jit_update(lakehouse.clone(), Some(whole_range))
+        .await?;
     let source_partitions = PartitionCache::fetch_overlapping_insert_range_for_view(
         &lake.db_pool,
-        blocks_view.get_view_set_name(),
-        blocks_view.get_view_instance_id(),
+        instance.get_view_set_name(),
+        instance.get_view_instance_id(),
         whole_range,
     )
     .await?;
     let all_blocks = fetch_process_blocks(
         lakehouse.clone(),
-        &blocks_view,
+        &instance,
         &source_partitions,
         &whole_range,
         process_meta.clone(),
@@ -323,7 +328,7 @@ async fn generate_process_jit_partitions_batched_matches_fetch_and_group() -> Re
         let batched_specs = generate_process_jit_partitions(
             &config,
             lakehouse.clone(),
-            &blocks_view,
+            &instance,
             &query_range,
             process_meta.clone(),
             "log",

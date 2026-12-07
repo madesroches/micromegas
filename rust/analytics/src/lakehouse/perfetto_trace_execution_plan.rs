@@ -6,6 +6,7 @@ use super::{
     query::SessionRange,
     read_scope::CallerContext,
     session_configurator::NoOpSessionConfigurator,
+    thread_spans_view::refresh_thread_spans_blocks,
     view_factory::ViewFactory,
 };
 use crate::dfext::{
@@ -189,6 +190,7 @@ impl ExecutionPlan for PerfettoTraceExecutionPlan {
 
         // Create the stream directly without channels
         let stream = generate_perfetto_trace_stream(
+            self.process_uuid,
             process_id,
             span_types,
             time_range,
@@ -212,8 +214,10 @@ impl ExecutionPlan for PerfettoTraceExecutionPlan {
 }
 
 /// Creates a stream of Perfetto trace chunks using streaming architecture
+#[allow(clippy::too_many_arguments)]
 #[span_fn]
 fn generate_perfetto_trace_stream(
+    process_uuid: Uuid,
     process_id: String,
     span_types: SpanTypes,
     time_range: TimeRange,
@@ -234,6 +238,7 @@ fn generate_perfetto_trace_stream(
         let generation_task = spawn_with_context(async move {
             generate_streaming_perfetto_trace(
                 chunk_sender_writer,
+                process_uuid,
                 process_id,
                 span_types,
                 time_range,
@@ -294,6 +299,7 @@ fn generate_perfetto_trace_stream(
 #[allow(clippy::too_many_arguments)]
 async fn generate_streaming_perfetto_trace(
     chunk_sender: ChunkSender,
+    process_uuid: Uuid,
     process_id: String,
     span_types: SpanTypes,
     time_range: TimeRange,
@@ -313,7 +319,7 @@ async fn generate_streaming_perfetto_trace(
     // `view_instance` calls further down) -- if that process is readable, everything these
     // statements can reach is readable too. A deliberate deviation from naive scope inheritance.
     let ctx = super::query::make_session_context(
-        lakehouse,
+        lakehouse.clone(),
         part_provider,
         SessionRange::Query(TimeRange {
             begin: time_range.begin,
@@ -348,6 +354,9 @@ async fn generate_streaming_perfetto_trace(
     }
 
     if matches!(span_types, SpanTypes::Thread | SpanTypes::Both) {
+        if !threads.is_empty() {
+            refresh_thread_spans_blocks(&lakehouse, process_uuid, &time_range).await?;
+        }
         generate_thread_spans_with_writer(&mut writer, &ctx, &time_range, &threads).await?;
     }
 
@@ -403,9 +412,9 @@ fn format_thread_spans_query(stream_id: &str, time_range: &TimeRange) -> String 
 
 /// Generate thread spans with parallel JIT and sequential writing.
 ///
-/// JIT partition locking is per-(view_set_name, view_instance_id), and each thread
-/// has a unique stream_id used as view_instance_id. This means different threads
-/// get different lock keys, making parallel JIT safe.
+/// Each thread has its own `thread_spans` instance, keyed by its stream_id. They all share the
+/// process's `blocks` instance, which the caller refreshes once before this fan-out so the
+/// per-thread refreshes only probe it.
 ///
 /// Strategy:
 /// - Spawn tasks with spawn_with_context() for true multi-threaded parallelism

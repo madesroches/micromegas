@@ -24,6 +24,7 @@ use micromegas_analytics::lakehouse::partition_cache::{LivePartitionProvider, Pa
 use micromegas_analytics::lakehouse::partition_source_data::{
     PartitionSourceBlock, SourceDataBlocksInMemory,
 };
+use micromegas_analytics::lakehouse::process_blocks_view::ProcessBlocksView;
 use micromegas_analytics::lakehouse::processes_view::make_processes_view;
 use micromegas_analytics::lakehouse::query::{SessionRange, query};
 use micromegas_analytics::lakehouse::read_scope::CallerContext;
@@ -2298,10 +2299,11 @@ async fn thread_spans_batched_generation_matches_per_segment() -> Result<()> {
         target_rows_per_query: 2,
     };
 
+    let instance = ProcessBlocksView::new(process_meta.process_id);
     let batched_specs = generate_stream_jit_partitions(
         &config,
         lakehouse.clone(),
-        &blocks_view,
+        &instance,
         &full_range,
         stream_meta.clone(),
         process_meta.clone(),

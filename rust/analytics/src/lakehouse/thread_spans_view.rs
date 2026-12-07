@@ -1,14 +1,15 @@
 use super::{
-    blocks_view::BlocksView,
     dataframe_time_bounds::{DataFrameTimeBounds, NamedColumnsTimeBounds},
     jit_partitions::{
         BlockOrder, BucketSizing, JitPartitionConfig, blocks_insert_time_range,
         generate_stream_jit_partitions, group_contiguous_block_chains, is_jit_partition_up_to_date,
+        refresh_process_blocks,
     },
     lakehouse_context::LakehouseContext,
     partition_cache::PartitionCache,
     partition_source_data::{SourceDataBlocksInMemory, hash_to_object_count},
     partitioned_execution_plan::{OrderingBounds, ScanOrdering},
+    process_blocks_view::ProcessBlocksView,
     view::{PartitionSpec, ScanSortColumn, View, ViewMetadata},
     view_factory::{ViewFactory, ViewMaker},
 };
@@ -51,6 +52,37 @@ impl ThreadSpansViewMaker {
     pub fn new(view_factory: Arc<ViewFactory>) -> Self {
         Self { view_factory }
     }
+}
+
+// ThreadSpansView builds cross-block call trees and declares ScanOrdering::Concatenated over
+// `begin` (see get_scan_output_ordering below), so its JIT partitions must be event-time ordered,
+// not insert-time ordered -- see BlockOrder::EventTime's docs.
+fn thread_spans_jit_config() -> JitPartitionConfig {
+    JitPartitionConfig {
+        block_order: BlockOrder::EventTime,
+        bucket_sizing: BucketSizing::Fixed(TimeDelta::hours(1)),
+        ..Default::default()
+    }
+}
+
+/// Brings the process's shared `blocks` instance up to date over the range every per-thread
+/// `thread_spans` refresh will use, so callers fanning out over threads can do the extract once.
+pub async fn refresh_thread_spans_blocks(
+    lakehouse: &Arc<LakehouseContext>,
+    process_id: Uuid,
+    query_range: &TimeRange,
+) -> Result<()> {
+    let BucketSizing::Fixed(slice) = thread_spans_jit_config().bucket_sizing else {
+        anyhow::bail!("thread spans JIT config must use fixed bucket sizing");
+    };
+    refresh_process_blocks(
+        lakehouse,
+        &ProcessBlocksView::new(process_id),
+        query_range,
+        slice,
+    )
+    .await?;
+    Ok(())
 }
 
 // Shared by the maker and the view so the catalog report cannot drift from the declaration.
@@ -387,15 +419,8 @@ impl View for ThreadSpansView {
             last_block_end_time,
         )
         .with_context(|| "make_time_converter_from_latest_timing")?;
-        let blocks_view = BlocksView::new(lakehouse.default_audience())?;
-        // ThreadSpansView builds cross-block call trees and declares ScanOrdering::Concatenated
-        // over `begin` (see get_scan_output_ordering below), so its JIT partitions must be
-        // event-time ordered, not insert-time ordered -- see BlockOrder::EventTime's docs.
-        let config = JitPartitionConfig {
-            block_order: BlockOrder::EventTime,
-            bucket_sizing: BucketSizing::Fixed(TimeDelta::hours(1)),
-            ..Default::default()
-        };
+        let blocks_view = ProcessBlocksView::new(process.process_id);
+        let config = thread_spans_jit_config();
         let partitions = generate_stream_jit_partitions(
             &config,
             lakehouse.clone(),

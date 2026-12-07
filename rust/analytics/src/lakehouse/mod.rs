@@ -109,6 +109,8 @@ pub mod partitioned_table_provider;
 pub mod perfetto_trace_execution_plan;
 /// Table function for generating Perfetto trace chunks
 pub mod perfetto_trace_table_function;
+/// Per-process instance of the `blocks` view, extracted on demand from the global one
+pub mod process_blocks_view;
 /// Table function returning thread and/or async spans from all CPU streams of a process
 pub mod process_spans_table_function;
 /// Shared utilities for discovering CPU streams of a process

@@ -220,7 +220,8 @@
 //! |processes.properties | Array of {key: utf8, value: utf8} | self-reported metadata by the process                  |
 //! |audience      |Dictionary(Int32, Utf8)      | this block's own write audience, never derived from its process_id/stream_id -- server-written, never `NULL` |
 //!
-//! There is only one instance in this view set and it is implicitly available.
+//! The `global` instance is implicitly available. `view_instance('blocks', process_id)` returns
+//! the same columns restricted to one process; it is extracted on demand from the global view.
 //!
 //!
 //!
@@ -232,7 +233,7 @@ use super::{
     async_events_view::AsyncEventsViewMaker, images_view::ImagesViewMaker, log_view::LogViewMaker,
     metrics_view::MetricsViewMaker, net_spans_view::NetSpansViewMaker,
     otel::histograms_view::OtelHistogramsViewMaker, otel::spans_view::OtelSpansViewMaker,
-    thread_spans_view::ThreadSpansViewMaker, view::View,
+    process_blocks_view::BlocksViewMaker, thread_spans_view::ThreadSpansViewMaker, view::View,
 };
 use anyhow::Result;
 use datafusion::arrow::datatypes::Schema;
@@ -326,7 +327,7 @@ pub async fn default_view_factory(
     lake: Arc<DataLakeConnection>,
     default_audience: Arc<str>,
 ) -> Result<ViewFactory> {
-    let blocks_view = Arc::new(BlocksView::new(default_audience)?);
+    let blocks_view = Arc::new(BlocksView::new(default_audience.clone())?);
     let processes_view = Arc::new(
         make_processes_view(
             runtime.clone(),
@@ -358,6 +359,10 @@ pub async fn default_view_factory(
         blocks_view,
     ];
     let mut factory = ViewFactory::new(global_views);
+    factory.add_view_set(
+        String::from("blocks"),
+        Arc::new(BlocksViewMaker { default_audience }),
+    );
     factory.add_view_set(String::from("images"), images_view_maker);
     factory.add_view_set(String::from("log_entries"), log_view_maker.clone());
     factory.add_view_set(String::from("measures"), metrics_view_maker);
