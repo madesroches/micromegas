@@ -159,6 +159,9 @@ def _normalize_symbol_hashes(text: str) -> str:
     text = re.sub(r"__h[0-9a-f]{16}\b", "__hXXXX", text)
     # wasm-bindgen glue: trailing _<16 hex digits> on __wbg_ prefixed names
     text = re.sub(r"(__wbg_\w+?)_[0-9a-f]{16}\b", r"\1_XXXX", text)
+    # Closure cast comments embed function-table indices, which shift whenever
+    # any code in the wasm binary changes (e.g. a dependency bump).
+    text = re.sub(r"\b(dtor_idx|shim_idx): \d+", r"\1: N", text)
     return text
 
 
