@@ -1,7 +1,7 @@
 # Dependabot Alerts: glob and rsa Plan
 
 ## Overview
-Four alerts are open (alerts 751 to 754), for two advisories. Three are the same `glob` advisory in three JavaScript projects (alerts 752, 753, 754), and one is `rsa` in `rust/Cargo.lock` (alert 751). The `glob` alerts can be fixed now, but only by crossing major versions, because 14.0.6 is the first patched release and nothing older was backported. The `rsa` alert cannot be fixed today: the patched crate exists, but a released `openidconnect` that uses it does not. The plan fixes the `glob` alerts, leaves `rsa` open and documented, and pre-writes the `rsa` migration for when the upstream release lands.
+Four alerts are open (alerts 751 to 754), for two advisories. Three are the same `glob` advisory in three JavaScript projects (alerts 752, 753, 754), and one is `rsa` in `rust/Cargo.lock` (alert 751). The `glob` alerts can be fixed now, but only by crossing major versions, because 14.0.6 is the first patched release and nothing older was backported. The `rsa` alert cannot be fixed today: the patched crate exists, but a released `openidconnect` that uses it does not. The plan fixes the `glob` alerts, and leaves `rsa` open and documented.
 
 ## Current State (alerts as of 2026-12-07)
 
@@ -16,14 +16,14 @@ Four alerts are open (alerts 751 to 754), for two advisories. Three are the same
 
 ### glob consumers
 - Root `yarn.lock`, `glob@^8.0.3`: the `grafana` workspace's direct devDependency (`grafana/package.json:57`), used only by webpack config in `grafana/.config/webpack/utils.ts:4-7` (`import glob from 'glob'` plus `util.promisify`).
-- Root `yarn.lock`, `glob@^7.1.4`: `test-exclude@6.0.0`, pulled by `babel-plugin-istanbul@7.0.1` (the latest release; it pins `test-exclude@^6.0.0`) for jest coverage.
+- Root `yarn.lock`, `glob@^7.1.4`: `test-exclude@6.0.0`, pulled by `babel-plugin-istanbul@7.0.1` (the version jest 30 pins via `@jest/transform`; it pins `test-exclude@^6.0.0`) for jest coverage.
 - `welcome/yarn.lock`, `glob@^7.1.3`: `rimraf@3.0.2`, pulled by `flat-cache@3.2.0` (eslint 8's cache, `welcome/package.json:39`).
 - Everything else already resolves to `glob@14.0.7` through the existing root resolution `"glob@^10.3.10": "^14.0.6"` (`package.json:28`).
 
 `analytics-web-app` and the `doc/*` projects have no vulnerable `glob`.
 
 ### rsa
-`rsa` enters through three paths (`cargo tree -i rsa@0.9.10`): `jsonwebtoken 11.1.0` (`rust_crypto` feature), `openidconnect 4.0.1`, and the direct dependency in `micromegas-auth` and `analytics-web-srv` (`rust/Cargo.toml:90`; production code in `rust/auth/src/oidc.rs:9-10,326-331`, test key generation elsewhere).
+`rsa` enters through three paths (`cargo tree -i rsa@0.9.10`): `jsonwebtoken 11.1.0` (`rust_crypto` feature), `openidconnect 4.0.1`, and the direct dependency in `micromegas-auth` (and a dev-dependency in `analytics-web-srv`) (`rust/Cargo.toml:90`; production code in `rust/auth/src/oidc.rs:9-10,326-331`, test key generation elsewhere).
 
 Upstream state:
 - `rsa 0.10.0` is published and is the patched version.
@@ -39,27 +39,21 @@ All fixes are `package.json` changes plus lockfile regeneration, following the p
 
 1. **`grafana` direct dependency.** Raise `glob` to `^14.0.6` in `grafana/package.json` and remove `@types/glob`, which types the old default-export API. glob 14 has no default export and a native promise API, so update `grafana/.config/webpack/utils.ts` to `import { glob } from 'glob'` and drop the `util.promisify` wrapper (`globAsync` becomes `glob`). Node 22 is already required by `engines`, which satisfies glob 14's range. `.config/` is scaffolded by Grafana's plugin tooling, so note the local edit in the commit message so a future scaffold update is not a surprise.
 2. **`test-exclude` (root).** `test-exclude@6` runs `promisify(require('glob'))` at top level, which fails at module load with glob 14, so a plain `glob@^7.1.4` resolution would break coverage. Instead add a resolution `"test-exclude@^6.0.0": "^8.0.0"`. `test-exclude 8` uses the named `glob` export and depends on `glob ^13.0.6`, so also add `"glob@^13.0.6": "^14.0.6"` to land on the patched copy. Node `20 || >=22` is required, which is already the case.
-3. **`rimraf` (welcome).** `rimraf@3` also uses the old function-style `glob` API. Add a resolution `"rimraf@^3.0.2": "^6.1.4"` (depends on `glob ^14.0.3`, resolves to 14.0.7, node `20 || >=22`). `flat-cache@3` only uses `rimraf.sync(...)`, which `rimraf 6` still exports. If this proves incompatible, the fallback is upgrading `eslint` to 9 in `welcome`, which is larger and is only done if the resolution fails.
+3. **`rimraf` (welcome).** `rimraf@3` also uses the old function-style `glob` API. Add a resolution `"rimraf@^3.0.2": "^6.1.4"` (depends on `glob ^14.0.3`, resolves to 14.0.7 or later, node `20 || >=22`). `flat-cache@3` only uses `rimraf.sync(...)`, which `rimraf 6` still exports. If this proves incompatible, the fallback is upgrading `eslint` to 9 in `welcome`, which is larger and is only done if the resolution fails.
 
 After these, the lockfiles should contain a single `glob` version (14.x) and no 7.x / 8.x entries.
 
-### rsa: stay open for now, pre-stage the migration
+### rsa: stay open for now
 Do not use a git dependency or `[patch]` on unreleased `openidconnect` `main`: it also moves `rand` and other crypto crates, and the repo's audit and dependency policy assume released crates. Do not dismiss the alert (project rule). Revisit when `openidconnect` publishes a release that requires `rsa ^0.10`.
-
-When that release exists, the migration is:
-- Bump `openidconnect`, `jsonwebtoken` to 12, and `rsa` to 0.10 in `rust/Cargo.toml` together.
-- Port `rust/auth/src/oidc.rs:326-331`: `rsa 0.10` replaces `BigUint` with the `crypto-bigint` types, and moves to `rand_core 0.10`, so `RsaPublicKey::new` and the `OsRng` use in tests (`auth/tests/test_utils.rs`, `analytics-web-srv/tests/auth_integration.rs`) need adjusting. The compiler enumerates every call site.
-- Remove the `RUSTSEC-2023-0071` ignore from `rust/.cargo/audit.toml`. The `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` ignores cite the same two crates; recheck whether they can also be dropped.
-- Record `jsonwebtoken`'s 12.0.0 major bump as a **Minor breaking change** in the changelog only if our public Rust API changes.
 
 ## Implementation Steps
 1. Work on the existing `dependabot-alerts-glob-rsa` branch.
 2. `grafana/package.json`: `glob` to `^14.0.6` and remove `@types/glob` (`grafana/package.json:37`; glob 14 ships its own types). Edit `grafana/.config/webpack/utils.ts` as above.
-3. Root `package.json` `resolutions`: add `"glob@^13.0.6": "^14.0.6"` and `"test-exclude@^6.0.0": "^8.0.0"`. Run `yarn install` at the root, then `yarn why glob` to confirm only 14.x remains.
+3. Root `package.json` `resolutions`: add `"glob@^13.0.6": "^14.0.6"` and `"test-exclude@^6.0.0": "^8.0.0"`. Run `yarn install` at the root, then `yarn why glob` to confirm only 14.x remains, and `yarn why test-exclude` to confirm only 8.x.
 4. `welcome/package.json` `resolutions`: add `"rimraf@^3.0.2": "^6.1.4"`. Run `yarn install` in `welcome`, then `yarn why glob`.
-5. `git diff --stat`: only the manifests, `utils.ts`, and the two lockfiles change (plus `audit.toml` and `CHANGELOG.md` below).
-6. `rust/.cargo/audit.toml`: comment-only refresh. The "no fix available / latest releases" wording on `RUSTSEC-2023-0071`, `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` is stale (`rsa 0.10.0` and `jsonwebtoken 12.0.0` exist); set the `RUSTSEC-2023-0071` removal condition to "an openidconnect release requiring rsa ^0.10". The ignores stay.
-7. `CHANGELOG.md`, under Unreleased: `**Security:** Move glob to 14.0.6+ in the root and welcome JavaScript lockfiles (grafana workspace dependency, plus test-exclude and rimraf resolutions), clearing the open Dependabot alerts. No SQL changes.`
+5. `rust/.cargo/audit.toml`: comment-only refresh. The "no fix available / latest releases" wording is stale: `rsa 0.10.0`, `jsonwebtoken 12.0.0` and `openidconnect 4.1.0` are released. Set the `RUSTSEC-2023-0071` removal condition to "an openidconnect release requiring rsa ^0.10". For `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620`, state that they clear once `openidconnect` and `jsonwebtoken` are both bumped (together with the rsa migration). Replace "move off the pure-Rust rsa crate" with the rsa ^0.10 condition and drop "4.0.1 is the latest published release". The ignores stay.
+6. `CHANGELOG.md`, under Unreleased: `**Security:** Move glob to 14.0.6+ in the root and welcome JavaScript lockfiles (grafana workspace dependency, plus test-exclude and rimraf resolutions), clearing the open Dependabot alerts for glob. No SQL changes.`
+7. `git diff --stat` matches Files to Modify.
 8. Commit locally. Push or open a PR only on explicit instruction. Alert 751 stays open and stays in the PR description as deliberately not addressed.
 
 ## Files to Modify
@@ -72,8 +66,6 @@ When that release exists, the migration is:
 - `rust/.cargo/audit.toml` (comments only)
 - `CHANGELOG.md`
 
-Deferred, for the `rsa` migration: `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/auth/src/oidc.rs`, `rust/auth/tests/test_utils.rs`, `rust/analytics-web-srv/tests/auth_integration.rs`, and removal of the `rust/.cargo/audit.toml` ignores.
-
 ## Trade-offs
 - **Resolve `glob@^7.1.4` straight to 14.** Smaller diff, but it breaks `test-exclude@6` at module load and `rimraf@3` at runtime because the default-export function API is gone. Bumping the consumers instead keeps the packages working.
 
@@ -81,6 +73,7 @@ Deferred, for the `rsa` migration: `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/a
 - Alert 751 (`rsa`) is intentionally left open; the `audit.toml` ignore remains in place until an `openidconnect` release moves to `rsa 0.10`.
 - The `rsa` alert is tracked under #1246 (per `audit.toml`); no new issue.
 - A git dependency on `openidconnect` `main` was rejected.
+- The `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` ignores stay: removing them needs `openidconnect` 4.1.0 and `jsonwebtoken` 12.0.0 together, the same bump as the rsa migration, and `jsonwebtoken` 12 alone pulls a second `rsa` copy.
 
 ## Documentation
 `CHANGELOG.md` only. No `mkdocs/` change.
@@ -91,6 +84,3 @@ No new automated tests: dependency and build-tooling changes only, and the check
 - Root, grafana workspace: `yarn workspace micromegas-micromegas-datasource build`, which runs `getEntries()` through the new `glob` call, and its `typecheck` and `lint` scripts. Run tests with `yarn workspace micromegas-micromegas-datasource test:ci --coverage` (the `test` script is interactive `jest --watch --onlyChanged` and does not cover `test-exclude`). Coverage fails on main today (the root resolution `"minimatch": "^11.0.8"` breaks `test-exclude@6`) and should pass after the `test-exclude@8` resolution.
 - `welcome`: `yarn lint` plus `yarn eslint . --cache` (only proves the rimraf module loads; flat-cache's `del()`/`destroy()` are what call `rimraf.sync`), then `yarn build`. Directly check rimraf with a node call: `require('rimraf').sync(<tmpfile>, { glob: false })`.
 - After merge, confirm GitHub re-scans and alerts 752, 753, and 754 close. Do not dismiss anything that stays open, including alert 751.
-
-## Manual Verification
-- In the root, `yarn why glob` and `yarn why test-exclude` show only `glob@14.x` and `test-exclude@8.x`. Not automated because it is a one-time lockfile inspection.
