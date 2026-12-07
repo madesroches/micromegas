@@ -16,13 +16,13 @@ ignore = [
     # auth's tests, so the vulnerable operation is not exercised in
     # production. Low risk here on those grounds alone.
     #
-    # No fix is available and there is no upgrade path: rsa enters via THREE
-    # paths -- jsonwebtoken (rust_crypto feature), a direct dep in auth, and
-    # openidconnect 4.0.1 (pulls rsa in its default features). openidconnect
-    # 4.0.1 is the latest published release, so bumping it cannot drop rsa,
-    # and swapping jsonwebtoken alone leaves the openidconnect path. Clearing
-    # this requires the OIDC stack to move off the pure-Rust rsa crate.
-    # Revisit when rsa ships a fix or openidconnect drops it; tracked under #1246.
+    # rsa 0.10.0 is the patched release, but rsa enters via THREE paths --
+    # jsonwebtoken (rust_crypto feature), a direct dep in auth, and
+    # openidconnect (non-optional dependency). The latest openidconnect
+    # release, 4.1.0, still requires rsa ^0.9.2, so moving jsonwebtoken and
+    # our direct dependency alone would leave two rsa versions in the tree and
+    # the alert open. Remove once an openidconnect release requires rsa ^0.10;
+    # tracked under #1246.
     "RUSTSEC-2023-0071",
 
     # quick-xml 0.39.4 (via object_store 0.13.2): DoS in XML parsing of
@@ -48,11 +48,13 @@ ignore = [
 
     # crypto-bigint 0.5.5 (RUSTSEC-2026-0387): constant-time timing variability.
     # Fix is >=0.7.6, but it is pinned ^0.5 by elliptic-curve 0.13, which
-    # p256/p384 0.13 reach via jsonwebtoken 11.1.0 and openidconnect 4.0.1
-    # (both latest releases). We only verify ES256/ES384 signatures over
-    # public keys, so no secret-dependent arithmetic runs in production.
-    # Remove once jsonwebtoken/openidconnect move to RustCrypto curves built
-    # on crypto-bigint >=0.7.
+    # p256/p384 0.13 reach via jsonwebtoken 11.1.0 and openidconnect 4.0.1.
+    # openidconnect 4.1.0 and jsonwebtoken 12.0.0 clear the advisory (p256/p384
+    # 0.14), but are held back by `multiple-versions = "deny"` in deny.toml,
+    # since the bump duplicates rsa (0.9 and 0.10), hmac and signature. We only
+    # verify ES256/ES384 signatures over public keys, so no secret-dependent
+    # arithmetic runs in production. Remove once an openidconnect release on
+    # rsa ^0.10 lets the bump land without duplicate crates.
     "RUSTSEC-2026-0387",
 
     # libsqlite3-sys 0.30.1 (RUSTSEC-2026-0459): lockfile-only. We do not
@@ -78,7 +80,9 @@ ignore = [
     # compiler plus a CPU with avx512ifma/avx512vl; we build on stable (pinned
     # in rust-toolchain.toml), so it is never compiled in. Fix is >=5.1.0, but
     # ed25519-dalek 2.2.0 pins ^4, and it is pulled in by jsonwebtoken 11.1.0
-    # and openidconnect 4.0.1 (both latest releases). Remove once those move to
-    # ed25519-dalek 3 / curve25519-dalek >=5.1.
+    # and openidconnect 4.0.1. openidconnect 4.1.0 and jsonwebtoken 12.0.0 move
+    # to ed25519-dalek 3 but are held back by `multiple-versions = "deny"` in
+    # deny.toml (see RUSTSEC-2026-0387). Remove once an openidconnect release
+    # on rsa ^0.10 lets the bump land without duplicate crates.
     "RUSTSEC-2026-0620",
 ]

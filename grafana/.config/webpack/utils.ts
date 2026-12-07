@@ -1,10 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import util from 'util';
-import glob from 'glob';
+import { glob } from 'glob';
 import { SOURCE_DIR } from './constants';
-
-const globAsync = util.promisify(glob);
 
 export function getPackageJson() {
   return require(path.resolve(process.cwd(), 'package.json'));
@@ -22,11 +19,11 @@ export function hasReadme() {
 
 export async function getEntries(): Promise<Record<string, string>> {
   const parent = '..';
-  const pluginsJson = await globAsync('**/src/**/plugin.json');
+  const pluginsJson = await glob('**/src/**/plugin.json');
   
   const plugins = await Promise.all(pluginsJson.map(pluginJson => {
     const folder = path.dirname(pluginJson);
-    return globAsync(`${folder}/module.{ts,tsx,js}`);
+    return glob(`${folder}/module.{ts,tsx,js}`);
   }));
 
   return plugins.reduce((result, modules) => {
