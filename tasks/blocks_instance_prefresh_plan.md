@@ -139,10 +139,11 @@ generate_streaming_perfetto_trace / process_spans
   a design change with its own questions (lock scope, holding a connection during the extract,
   replicas), tracked in #1844. The pre-refresh removes the regression #1822 introduced, a few
   lines at the two fan-outs it introduced it at.
-- **Residual duplication.** Between the pre-refresh and the per-thread probes, the minute can roll
-  over or a new global partition can land. The per-thread refreshers then all re-extract that
-  open-edge minute concurrently. That costs one minute of global `blocks` per thread, not the cold
-  range, and is left to #1844.
+- **Residual duplication.** The per-thread refreshers all re-extract the open-edge minute
+  concurrently. Its probe counts the global `blocks` of every process, and under live ingestion
+  the daemon lands a new global partition about every second, so the minute is stale again by the
+  time the threads probe it. This happens on every fan-out, not only when the minute rolls over.
+  It costs one minute of global `blocks` per thread, not the cold range, and is left to #1844.
 
 ## Documentation
 
@@ -169,11 +170,14 @@ ingestion.
 1. Run `python3 local_test_env/ai_scripts/start_services.py`. Run a test app that emits thread
    spans from several threads for a few minutes, and wait for the daemon to materialize global
    `blocks`.
-2. On a process never queried before, run:
-   `micromegas-query "SELECT count(*) FROM perfetto_trace_chunks('<pid>', 'thread', NOW() - INTERVAL '30 minutes', NOW())" --begin 30m`.
-3. Expected: in `/tmp/analytics.log`, each `[PARTITION_WRITE_COMMIT] view=blocks/<pid>` time
-   range appears once. On the current branch it appears up to once per thread, with the same range
-   repeated.
+2. On a process never queried before, fetch the trace with the Python client (with
+   `micromegas-query`, `perfetto_trace_chunks` fails to plan under any projection, `count(*)`
+   included):
+   `micromegas.connect('grpc://localhost:50051').query("SELECT * FROM perfetto_trace_chunks('<pid>', 'thread', NOW() - INTERVAL '30 minutes', NOW())")`.
+3. Expected: in `/tmp/analytics.log`, each closed-minute `[PARTITION_WRITE_COMMIT]
+   view=blocks/<pid>` time range appears once, before any `thread_spans` commit. The open-edge
+   minute appears up to once per thread (see Residual duplication). Without the pre-refresh, the
+   closed minutes also repeat up to once per thread.
 4. Repeat with `SELECT count(*) FROM process_spans('<pid>', 'thread')` and `--begin 30m` on another
    fresh process. The expectation is the same.
 
