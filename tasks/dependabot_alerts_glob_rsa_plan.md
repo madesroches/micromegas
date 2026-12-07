@@ -23,7 +23,7 @@ Four alerts are open (alerts 751 to 754), for two advisories. Three are the same
 `analytics-web-app` and the `doc/*` projects have no vulnerable `glob`.
 
 ### rsa
-`rsa` enters through three paths (`cargo tree -i rsa@0.9.10`): `jsonwebtoken 11.1.0` (`rust_crypto` feature), `openidconnect 4.0.1`, and the direct dependency in `micromegas-auth` (and a dev-dependency in `analytics-web-srv`) (`rust/Cargo.toml:90`; production code in `rust/auth/src/oidc.rs:9-10,326-331`, test key generation elsewhere).
+`rsa` enters through three paths (`cargo tree -i rsa@0.9.10`): `jsonwebtoken 11.1.0` (`rust_crypto` feature), `openidconnect 4.0.1`, and the direct dependency in `micromegas-auth` (and a dev-dependency in `analytics-web-srv`) (`rust/Cargo.toml:90`; production code in `rust/auth/src/oidc.rs:9-10,326-331`, test key generation in `rust/auth/tests/oidc_tests.rs`, `rust/auth/tests/test_utils.rs` and `rust/analytics-web-srv/tests/auth_integration.rs`).
 
 Upstream state:
 - `rsa 0.10.0` is published and is the patched version.
@@ -51,9 +51,13 @@ Do not use a git dependency or `[patch]` on unreleased `openidconnect` `main`: i
 2. `grafana/package.json`: `glob` to `^14.0.6` and remove `@types/glob` (`grafana/package.json:37`; glob 14 ships its own types). Edit `grafana/.config/webpack/utils.ts` as above.
 3. Root `package.json` `resolutions`: add `"glob@^13.0.6": "^14.0.6"` and `"test-exclude@^6.0.0": "^8.0.0"`. Run `yarn install` at the root, then `yarn why glob` to confirm only 14.x remains, and `yarn why test-exclude` to confirm only 8.x.
 4. `welcome/package.json` `resolutions`: add `"rimraf@^3.0.2": "^6.1.4"`. Run `yarn install` in `welcome`, then `yarn why glob`.
-5. `rust/.cargo/audit.toml`: comment-only refresh. The "no fix available / latest releases" wording is stale: `rsa 0.10.0`, `jsonwebtoken 12.0.0` and `openidconnect 4.1.0` are released. Set the `RUSTSEC-2023-0071` removal condition to "an openidconnect release requiring rsa ^0.10". For `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620`, state that they clear once `openidconnect` and `jsonwebtoken` are both bumped (together with the rsa migration). Replace "move off the pure-Rust rsa crate" with the rsa ^0.10 condition and drop "4.0.1 is the latest published release". The ignores stay.
+5. `rust/.cargo/audit.toml`: comment-only refresh. The "no fix available / latest releases" wording is stale: `rsa 0.10.0`, `jsonwebtoken 12.0.0` and `openidconnect 4.1.0` are released. Replace these phrases:
+   - `RUSTSEC-2023-0071` entry: "No fix is available and there is no upgrade path" and "Revisit when rsa ships a fix or openidconnect drops it". Removal condition becomes "an openidconnect release requiring rsa ^0.10". Also replace "move off the pure-Rust rsa crate" with that condition and drop "4.0.1 is the latest published release".
+   - `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` entries: "jsonwebtoken 11.1.0 and openidconnect 4.0.1 (both latest releases)". State that `openidconnect 4.1.0` and `jsonwebtoken 12.0.0` clear the advisory (p256/p384 0.14, ed25519-dalek 3) but are held back by `multiple-versions = "deny"` in `rust/deny.toml`, since the bump duplicates `rsa` (0.9 and 0.10), `hmac` and `signature`. Removal condition: "an openidconnect release on rsa ^0.10, so the bump yields no duplicate crates".
+
+   The ignores stay.
 6. `CHANGELOG.md`, under Unreleased: `**Security:** Move glob to 14.0.6+ in the root and welcome JavaScript lockfiles (grafana workspace dependency, plus test-exclude and rimraf resolutions), clearing the open Dependabot alerts for glob. No SQL changes.`
-7. `git diff --stat` matches Files to Modify.
+7. `git diff --stat` matches Files to Modify, and `git status` shows no untracked `welcome/.eslintcache` (delete it if present).
 8. Commit locally. Push or open a PR only on explicit instruction. Alert 751 stays open and stays in the PR description as deliberately not addressed.
 
 ## Files to Modify
@@ -73,7 +77,7 @@ Do not use a git dependency or `[patch]` on unreleased `openidconnect` `main`: i
 - Alert 751 (`rsa`) is intentionally left open; the `audit.toml` ignore remains in place until an `openidconnect` release moves to `rsa 0.10`.
 - The `rsa` alert is tracked under #1246 (per `audit.toml`); no new issue.
 - A git dependency on `openidconnect` `main` was rejected.
-- The `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` ignores stay: removing them needs `openidconnect` 4.1.0 and `jsonwebtoken` 12.0.0 together, the same bump as the rsa migration, and `jsonwebtoken` 12 alone pulls a second `rsa` copy.
+- The `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` ignores stay: `openidconnect` 4.1.0 and `jsonwebtoken` 12.0.0 are released and clear both advisories, but the bump is held back because `multiple-versions = "deny"` in `rust/deny.toml` rejects the duplicate `rsa` (0.9 and 0.10), `hmac` and `signature` crates it would add. They clear with an `openidconnect` release on `rsa ^0.10`.
 
 ## Documentation
 `CHANGELOG.md` only. No `mkdocs/` change.
@@ -82,5 +86,8 @@ Do not use a git dependency or `[patch]` on unreleased `openidconnect` `main`: i
 No new automated tests: dependency and build-tooling changes only, and the checks below exercise the existing suites.
 - Root: `yarn install --immutable` afterwards and in `welcome`, to confirm the lockfiles are consistent.
 - Root, grafana workspace: `yarn workspace micromegas-micromegas-datasource build`, which runs `getEntries()` through the new `glob` call, and its `typecheck` and `lint` scripts. Run tests with `yarn workspace micromegas-micromegas-datasource test:ci --coverage` (the `test` script is interactive `jest --watch --onlyChanged` and does not cover `test-exclude`). Coverage fails on main today (the root resolution `"minimatch": "^11.0.8"` breaks `test-exclude@6`) and should pass after the `test-exclude@8` resolution.
-- `welcome`: `yarn lint` plus `yarn eslint . --cache` (only proves the rimraf module loads; flat-cache's `del()`/`destroy()` are what call `rimraf.sync`), then `yarn build`. Directly check rimraf with a node call: `require('rimraf').sync(<tmpfile>, { glob: false })`.
+- `welcome`: `yarn lint` plus `yarn eslint . --cache --cache-location /tmp/welcome-eslintcache` (only proves the rimraf module loads; flat-cache's `del()`/`destroy()` are what call `rimraf.sync`; the temp location avoids leaving an untracked `welcome/.eslintcache`), then `yarn build`. Directly check rimraf with a node call: `require('rimraf').sync(<tmpfile>, { glob: false })`.
 - After merge, confirm GitHub re-scans and alerts 752, 753, and 754 close. Do not dismiss anything that stays open, including alert 751.
+
+## Open Questions
+- Should this branch clear RUSTSEC-2026-0387 and RUSTSEC-2026-0620 now, by bumping to `openidconnect` 4.1.0 and `jsonwebtoken` 12.0.0 and adding `deny.toml` skips for the duplicate `rsa`, `hmac` and `signature` crates, or keep the ignores until an `openidconnect` release on `rsa ^0.10`?
