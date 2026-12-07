@@ -37,8 +37,18 @@ global `blocks` keep landing.
     `WriteWhole` inserts one partition over `unit.range`, and `Replace` locks `unit.range`.
   - `Partition.updated` is set to `Utc::now()` on the writing host when the file is written
     (l. 1262), and stored in `lakehouse_partitions.updated`.
+  - `PartitionSpec::write` runs `write_partition_from_rows` (l. 1106) in a `spawn_with_context`
+    task, whose `'static` bound can't borrow a caller's transaction, and that task calls
+    `insert_partition`. `write_file` (`view.rs:37`) writes the file without registering it;
+    `SqlPartitionSpec`, the spec of both on-demand views, implements it, and the `Replace` branch
+    of `write_stale_unit` already uses it.
+  - `insert_partition` and `insert_partitions_replacing` call `delete_if_orphan` (l. 438) on
+    failure, which reads `lake.db_pool`. `release_empty_file` (l. 972), reached from
+    `write_partition_file`, registers an empty file with `add_file_for_cleanup` on
+    `lake.db_pool`.
 - `rust/analytics/src/lakehouse/jit_partitions.rs`: `PartitionFreshnessRow` (l. 1083) and
-  `fetch_freshness_candidates` (l. 1094) do not read `updated`.
+  `fetch_freshness_candidates` (l. 1094) do not read `updated`. `fetch_freshness_candidates` and
+  `on_demand_jit.rs`'s `settle_units` take `&PgPool`.
 - `rust/ingestion/src/data_lake_connection.rs`: `connect_to_data_lake` (l. 335) builds the pool
   with `pool_options(policy)` (l. 249) and sqlx defaults (`max_connections = 10`,
   `acquire_timeout = 30 s`). `rust/ingestion/src/remote_data_lake.rs` `connect_to_remote_data_lake`
@@ -56,9 +66,10 @@ global `blocks` keep landing.
 
 ### 1. A refresh lock that cannot collide with the insert lock
 
-Advisory locks belong to the Postgres session. If the refresher holds the insert key on connection
-A and the insert then takes the same key on connection B, the insert waits on its own caller
-forever. So the refresh lock gets its own key space:
+Advisory locks belong to the Postgres session and are re-entrant within it. The holder's own insert
+runs on the lock's session (section 4), but the daemon, merges and other JIT writers take the
+insert key on their own sessions. Sharing one key would make them wait for a whole extract, and
+make refreshers back off from short inserts. So the refresh lock gets its own key space:
 
 - In `write_partition.rs`, split `generate_partition_lock_key` into a namespaced hasher:
   `fn partition_lock_key(purpose: LockPurpose, view_set_name, view_instance_id, begin, end) -> i64`
@@ -88,17 +99,14 @@ loop {
   scaled by `0.5 + 0.5 × jitter`. It is pure, so the schedule is unit-tested. Jitter keeps waiters
   on the same key, within and across replicas, from retrying in lockstep. There is no give-up
   deadline: cancelling the query ends the loop.
-- Before calling `acquire_refresh_lock`, the refresher takes an owned permit from a per-process
-  `Arc<Semaphore>` (`DataLakeConnection::refresh_lock_permits`, built in `connect_to_data_lake` /
-  `connect_to_remote_data_lake` with `max(1, max_connections / 2)` permits, so no new knob). It
-  waits for the permit holding no connection, and the permit is stored in the `RefreshLock` and
-  released with it. The cap keeps a second acquire (re-settle, existence check,
-  `add_file_for_cleanup`, the insert's `db_pool.begin()`) from finding the pool full of lock
-  holders. `acquire_refresh_lock` takes the permit's semaphore as an argument so #1850 reuses it.
-- `RefreshLock` wraps the `Transaction`. `release(self)` rolls back, since nothing is written in
-  it, and logs a warning on failure, since the lock goes away with the session either way. Dropping
-  it on cancellation queues the rollback that sqlx flushes on return to the pool (see Current
-  State).
+- `RefreshLock` wraps the `Transaction` and hands out its connection (`conn(&mut self) -> &mut
+  PgConnection`), on which the holder does all its DB work (section 4). `commit(self)` commits
+  after a write. `release(self)` rolls back when nothing was written, and logs a warning on
+  failure, since the lock goes away with the session either way. Dropping it on cancellation
+  queues the rollback that sqlx flushes on return to the pool (see Current State).
+- Advisory locks are re-entrant per session, so a `RefreshLock`'s connection is never shared
+  between independent refreshers: two tasks on one session would both get the lock. Each holder
+  owns its connection.
 - `SET LOCAL` scopes the idle timeout to this transaction, so the holder's connection, idle for the
   length of the extract, survives a server-wide `idle_in_transaction_session_timeout` lower than an
   extract. Deployments need no configuration for it. The 30-minute bound still frees the key if a
@@ -130,8 +138,9 @@ New `async fn write_unit_locked(...) -> Result<LockedOutcome>` in `on_demand_jit
 the main loop and by `resolve_conflict`'s `Stale` branch:
 
 1. `acquire_refresh_lock(pool, partition_lock_key(LockPurpose::OnDemandRefresh, …, unit.range))`.
-2. Re-settle the unit under the lock: `settle_units(pool, view_meta, &[pseudo_bucket], unit.range)`,
-   the same call `resolve_conflict` makes today (factor out the pseudo-bucket construction).
+2. Re-settle the unit under the lock, on the lock's connection:
+   `settle_units(lock.conn(), view_meta, &[pseudo_bucket], unit.range)`, the same call
+   `resolve_conflict` makes today (factor out the pseudo-bucket construction).
 3. `pub fn decide_locked(unit, &grown_units, &new_rows, &seen_rows, file_schema_hash, probed_count, fresh_after) -> LockedDecision`
    with `pub enum LockedDecision { Grown, Covered, Write }` (both `pub`, since the tests live in the
    external `analytics/tests/` crate), a pure function:
@@ -140,11 +149,38 @@ the main loop and by `resolve_conflict`'s `Stale` branch:
    - `Covered`: `rewritten_since` holds, or `judge_unit` (with the probe's count and a fresh
      `fresh_after`) says `Covered`.
    - `Write`: anything else.
-4. `Write` → `write_stale_unit` as today, with the lock held until the insert has committed. Then
-   `release()`.
+4. `Write` → `write_stale_unit`, which takes the lock's connection and registers on it. Its
+   `WriteWhole` branch calls `whole.write_file` then `insert_partition`, as its `Replace` branch
+   already does with `insert_partitions_replacing`, so the spawned writer never needs the
+   connection. `lock.commit()` right after the insert makes the new partitions visible and
+   releases both advisory locks.
 5. Outcomes: `Written`, `ConcurrentlyCovered` (recorded as `on_demand_jit{outcome="concurrent_covered"}`),
    `Grown`, or `Conflict` (a `PartitionOverlapConflict` from the insert). For `Grown` and
    `Conflict`, the lock is released before returning.
+
+The holder thus needs one connection for the whole unit, so holders can't each wait on a second
+acquire from a pool they fill (a hold-and-wait deadlock that ends at sqlx's 30 s
+`acquire_timeout`):
+
+- `insert_partition` and `insert_partitions_replacing` take `conn: &mut PgConnection` instead of
+  `lake.db_pool.begin()`, and open their transaction with `conn.begin()`. On a fresh pooled
+  connection that is `BEGIN`; on the lock's connection sqlx issues `SAVEPOINT`. The insert lock is
+  taken inside the savepoint, on the same session as the refresh lock, and both are released at
+  the outer commit. Their `delete_if_orphan` cleanup takes a connection for its existence check
+  (is the file referenced?) and runs it on `conn` too.
+- The savepoint is what keeps the lock's transaction usable after a `PartitionOverlapConflict`:
+  only the savepoint rolls back, so the orphan cleanup and the release run on the holder's own
+  connection.
+- `write_partition_from_rows`, used by the daemon, merges, promotion and the other JIT writers,
+  acquires a pooled connection and passes it to `insert_partition`, so their behavior is
+  unchanged. `PartitionSpec::write` keeps its signature.
+- `fetch_freshness_candidates` and `settle_units` take `&mut PgConnection`. Callers without a lock
+  pass a pooled connection.
+- `release_empty_file`'s `add_file_for_cleanup` stays on `lake.db_pool`: the `temporary_files` row
+  must survive a rollback of the lock's transaction, or the empty file would be orphaned. It is a
+  rare second acquire, which cannot deadlock because the other holders need nothing more and
+  finish. After a failed `lock.commit()`, `write_unit_locked` runs `delete_if_orphan` on the pool
+  the same way, since the lock's connection is gone.
 
 Main loop: for `Grown` and `Conflict`, call `resolve_conflict` as it does for a conflict today.
 `resolve_conflict` runs its `settle_units`, optional `snapshot_sources` and re-probe **without**
@@ -158,9 +194,9 @@ was rewritten.
 
 ### 5. Database pool size
 
-The holder pins one pooled connection for the whole extract, and its insert and metadata reads
-need others, so the default of 10 starves under the observed peak of 7 concurrent per-process
-queries per replica.
+Each holder pins one pooled connection for the whole extract and needs no other, but every other
+query still needs connections for its metadata reads, so the default of 10 is tight under the
+observed peak of 7 concurrent per-process queries per replica.
 
 - `connect_to_data_lake` and `connect_to_remote_data_lake` gain a `max_connections: u32`
   parameter. Every call site has to choose a value, which the compiler enforces.
@@ -173,25 +209,25 @@ queries per replica.
   (`flight_sql_server.rs:271`) and the daemon pass `db_max_connections(...)` with their defaults.
   The monolith, which calls `connect_to_remote_data_lake` then `LakehouseContext::from_connection`,
   passes it to `connect_to_remote_data_lake`, and its one pool serves all roles.
-- The refresh-lock semaphore of section 2 is built from the same `max_connections`, and lives on
-  `DataLakeConnection` next to `db_pool`, so every refresher in the process shares it.
 
 ## Implementation Steps
 
 1. `write_partition.rs`: `LockPurpose` and `partition_lock_key`, with the existing insert call
    sites switched to `LockPurpose::Insert`. Then `refresh_lock_delay`, `RefreshLock`, and
-   `acquire_refresh_lock`. Add `rand` to `analytics/Cargo.toml`.
+   `acquire_refresh_lock`. Add `rand` to `analytics/Cargo.toml`. `insert_partition` and
+   `insert_partitions_replacing` take `&mut PgConnection` and begin on it;
+   `write_partition_from_rows` and the tests pass a pooled connection.
 2. `jit_partitions.rs`: add `updated` to `PartitionFreshnessRow` and its query, then fix every
-   construction site.
+   construction site. `fetch_freshness_candidates` takes `&mut PgConnection`, and its three
+   callers in `jit_partitions.rs` pass a pooled one.
 3. `on_demand_jit.rs`: `FRESHNESS_WINDOW`, the `fresh_after` argument of `judge_unit`,
-   `rewritten_since`, `decide_locked`, `write_unit_locked`. Rewire the main loop and
-   `resolve_conflict`. Add the `concurrent_covered` outcome. Update `judge_unit`'s doc comment
-   (l. 127-130): the count rule matches the daemon's `spec_is_up_to_date`, plus the `fresh_after`
-   tiling exception.
+   `rewritten_since`, `decide_locked`, `write_unit_locked`. `settle_units` and `write_stale_unit`
+   take `&mut PgConnection`, and `WriteWhole` switches to `write_file` + `insert_partition`. Rewire
+   the main loop and `resolve_conflict`. Add the `concurrent_covered` outcome. Update
+   `judge_unit`'s doc comment (l. 127-130): the count rule matches the daemon's
+   `spec_is_up_to_date`, plus the `fresh_after` tiling exception.
 4. Pool size: `max_connections` on `connect_to_data_lake`, `connect_to_remote_data_lake` and
-   `LakehouseContext::from_env`, `db_max_connections(default)`, and every call site. Build the
-   `refresh_lock_permits` semaphore from it in `DataLakeConnection`, and take a permit before
-   `acquire_refresh_lock` in `write_unit_locked`, held inside `RefreshLock`.
+   `LakehouseContext::from_env`, `db_max_connections(default)`, and every call site.
 5. Update the docs.
 6. Add a `CHANGELOG.md` entry under Unreleased.
 
@@ -208,7 +244,8 @@ queries per replica.
   `rust/telemetry-maintenance-srv/src/main.rs`, `rust/telemetry-ingestion-srv/src/main.rs`
   (each passes its own default to `db_max_connections`)
 - Tests that build `PartitionFreshnessRow` or call `connect_to_data_lake`: `analytics/tests/*`,
-  `ingestion/tests/*`, `public/tests/*`
+  `ingestion/tests/*`, `public/tests/*`; `analytics/tests/max_sort_key_time_persistence_db_test.rs`
+  also calls `insert_partition`
 - `mkdocs/docs/admin/materialized-views.md`, `mkdocs/docs/admin/flight-sql.md`,
   `mkdocs/docs/admin/monolith.md`, the ingestion and maintenance daemon admin docs, `CHANGELOG.md`
 
@@ -224,10 +261,13 @@ queries per replica.
 - **Transaction-scoped vs. session-scoped lock.** A session lock outlives a cancelled query on a
   connection that went back to the pool. The xact lock is released by the rollback that sqlx
   flushes on release.
-- **Namespaced refresh key vs. running the insert inside the lock's transaction.** Threading the
-  transaction through `PartitionSpec::write`, `write_partition_from_rows` and
-  `insert_partitions_replacing` would reuse one key, but it changes a trait that every view
-  implements. A separate key costs one hash input.
+- **Insert inside the lock's transaction vs. on its own pooled transaction.** The plan does both
+  halves of the old choice: the insert runs in a savepoint of the lock's transaction, and the
+  refresh key stays namespaced, because the insert lock is still taken for writers that take no
+  refresh lock. The cost is threading a connection through `insert_partition`,
+  `insert_partitions_replacing`, `fetch_freshness_candidates` and `settle_units`, which Rust API
+  churn allows and the compiler enumerates call site by call site. It buys one connection per
+  holder.
 - **Lock on the exact unit vs. on the whole instance.** An instance lock would make
   `resolve_conflict` unreachable, but it would also serialize disjoint units of the same instance,
   such as two dashboards on different weeks of the same process. The exact-unit lock keeps those
@@ -254,9 +294,15 @@ queries per replica.
 - One `MICROMEGAS_DB_MAX_CONNECTIONS` variable with per-binary defaults (32 for flight-sql-srv and
   the monolith, 10 for ingestion and the daemon), because a high default on ingestion would
   multiply across replicas and lose the pool cap as backpressure.
-- Cap refresh-lock holders at half the pool per process so second acquires always find a free
-  connection; the pool itself can't distinguish first from second acquires, and the resource that
-  deadlocks is per-process.
+- The holder runs its re-settle, existence check and insert (in a savepoint) on the lock's
+  connection, so a holder needs one connection and the pool can't deadlock; `add_file_for_cleanup`
+  stays on the pool so a rollback can't orphan a file.
+- Accepted trade-off: holders can still occupy the whole pool, so an unrelated query's metadata
+  read may wait for an extract to finish or fail at the 30 s acquire timeout (starvation, not
+  deadlock); no cap until that's seen in the wild.
+- `WriteWhole` registers through `write_file` + `insert_partition` rather than threading the
+  connection into `PartitionSpec::write`: its writer runs in a `'static` spawned task that can't
+  borrow the lock's transaction.
 - Clock skew between writer and reader hosts (`updated` is the writer's `Utc::now()`) is out of
   scope, assuming NTP-synced hosts: writer ahead → units look fresh for skew + 1 s; writer behind
   → the window never fires, but `rewritten_since` still lets waiters skip.
@@ -286,8 +332,8 @@ queries per replica.
     counts as fresh.
   - Add a bullet on connections: each in-progress extract holds one database connection, the
     pool defaults to 32 connections per flight-sql-srv or monolith process and 10 per ingestion or
-    maintenance process (`MICROMEGAS_DB_MAX_CONNECTIONS`), at most half of a process's pool can be
-    held by extracts at once, and the sum over all replicas and services must fit under the
+    maintenance process (`MICROMEGAS_DB_MAX_CONNECTIONS`), a pool full of extracts makes other
+    queries wait for one to finish, and the sum over all replicas and services must fit under the
     server's `max_connections`. That budget also includes flight-sql-srv's dedicated key-store
     pools (up to 3 pools of up to 4 connections each) and the monolith's ingestion-auth pool.
 - `mkdocs/docs/admin/flight-sql.md` and `mkdocs/docs/admin/monolith.md`: add
@@ -296,8 +342,9 @@ queries per replica.
 - `CHANGELOG.md`: the behavior change, the new `MICROMEGAS_DB_MAX_CONNECTIONS` env var, the new
   `on_demand_jit{outcome="concurrent_covered"}` outcome, and no SQL changes. **Minor breaking
   change:** `connect_to_data_lake`, `connect_to_remote_data_lake` and `LakehouseContext::from_env`
-  take `max_connections`, `PartitionFreshnessRow` gains `updated`, and `judge_unit` takes
-  `fresh_after`.
+  take `max_connections`, `PartitionFreshnessRow` gains `updated`, `judge_unit` takes
+  `fresh_after`, and `insert_partition`, `insert_partitions_replacing` and
+  `fetch_freshness_candidates` take a `&mut PgConnection` instead of using the pool.
 
 ## Testing Strategy
 
@@ -315,12 +362,10 @@ No-DB unit tests, under `rust/analytics/tests/`:
     differ and `updated` is older than the window; unchanged rows with a matching count →
     `Covered`; unchanged rows with a mismatched count → `Write`.
 - `write_partition_tests.rs`
-  - refresh-lock permits: a helper computing the permit count gives `max(1, n / 2)` (1 for n = 1,
-    16 for n = 32).
   - `refresh_lock_delay`: 50 ms at attempt 0 with jitter 1.0, half that with jitter 0.0, doubling
     per attempt, capped at 2 s, no overflow at large attempts.
   - `partition_lock_key`: `Insert` and `OnDemandRefresh` give different keys for the same view,
-    instance and range. This pins the deadlock fix.
+    instance and range.
 
 ## Manual Verification
 
@@ -349,6 +394,9 @@ on Postgres, so the repo rule keeps them out of automated tests.
    `pg_stat_activity` within a second (ingestion and the daemon also take advisory locks, so a
    total `pg_locks` count is not 0), and a new query on the same instance starts its extract
    immediately.
+7. Restart flight-sql-srv with `MICROMEGAS_DB_MAX_CONNECTIONS=2` and fire concurrent cold
+   `view_instance('blocks', …)` queries over 4 different processes (the generator and the
+   services). Expected: every query completes, with no acquire timeout in `/tmp/analytics.log`.
 
 ## Open Questions
 
