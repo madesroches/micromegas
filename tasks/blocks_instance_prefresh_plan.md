@@ -56,10 +56,7 @@ general problem, that on-demand writers serialize only after the extract, is tra
   range. It returns only the `PartitionCache`, and its two callers drop the `(_, …)`
   destructuring.
 
-The pre-refresh and the per-thread refresh then compute the instance range with the same code. The
-range has to match: a pre-refresh over the unaligned `[begin, end]` would leave
-`[trunc(begin, 1h), begin)` uncovered, and the driver can pick a different rung for a different
-span. Both would put the per-thread refreshers back to extracting concurrently.
+The pre-refresh and the per-thread refresh then compute the instance range with the same code.
 
 ### 2. One thread-spans entry point (`thread_spans_view.rs`)
 
@@ -74,16 +71,23 @@ span. Both would put the per-thread refreshers back to extracting concurrently.
 ### 3. Call it before each fan-out
 
 - **`generate_streaming_perfetto_trace`:**
-  - When thread spans are requested and `threads` is non-empty, parse `process_id` as a `Uuid` and
-    call `refresh_thread_spans_blocks(&lakehouse, pid, &time_range)` before
+  - When thread spans are requested and `threads` is non-empty, call
+    `refresh_thread_spans_blocks(&lakehouse, process_uuid, &time_range)` before
     `generate_thread_spans_with_writer`.
+  - `PerfettoTraceExecutionPlan` already holds `process_uuid: Uuid`. Add a `process_uuid: Uuid`
+    parameter to `generate_perfetto_trace_stream` and `generate_streaming_perfetto_trace`, and pass
+    `self.process_uuid` from `execute`.
   - `lakehouse` is currently moved into `make_session_context`, so clone it first.
 - **`process_spans` `execute`:**
   - Same call in the `SpanTypes::Thread | Both` branch, after `get_process_thread_list` and only
     when `threads` is non-empty.
+  - Capture `self.process_uuid` before the `try_stream!`, and clone `lakehouse` before it is moved
+    into `make_session_context`, as for perfetto.
   - Use `query_range.query_range()`. When it is `None` (an unbounded session), skip the call:
     `ThreadSpansView::jit_update` already rejects a missing range.
-- Errors propagate. Each per-thread refresh would hit the same failure anyway.
+- Errors propagate. Each per-thread refresh would hit the same failure anyway. In `process_spans`,
+  map the error with `DataFusionError::Internal(format!(...))` like the neighbouring calls inside
+  `try_stream!`.
 
 ### 4. Doc comment
 
@@ -106,9 +110,11 @@ generate_streaming_perfetto_trace / process_spans
    refresh-then-fetch returning `PartitionCache`, and update both callers.
 2. `thread_spans_view.rs`: add `thread_spans_jit_config` and `refresh_thread_spans_blocks`, and use
    the config in `jit_update`.
-3. `perfetto_trace_execution_plan.rs`: clone `lakehouse`, pre-refresh before
+3. `perfetto_trace_execution_plan.rs`: clone `lakehouse`, thread `process_uuid` through
+   `generate_perfetto_trace_stream` and `generate_streaming_perfetto_trace`, pre-refresh before
    `generate_thread_spans_with_writer`, and rewrite its doc comment.
-4. `process_spans_table_function.rs`: pre-refresh in the thread branch.
+4. `process_spans_table_function.rs`: clone `lakehouse` and capture `self.process_uuid` before the
+   `try_stream!`, then pre-refresh in the thread branch, mapping the error to `DataFusionError`.
 5. `CHANGELOG.md`: extend the #1822 Unreleased entry with one clause: the thread fan-outs in
    Perfetto traces and `process_spans` refresh the shared `blocks` instance once.
 6. `cargo fmt`, `cargo clippy --workspace -- -D warnings`, `cargo test -p micromegas-analytics`.
@@ -164,7 +170,7 @@ ingestion.
    spans from several threads for a few minutes, and wait for the daemon to materialize global
    `blocks`.
 2. On a process never queried before, run:
-   `micromegas-query "SELECT count(*) FROM perfetto_trace_chunks('<pid>', 'thread', NOW() - INTERVAL '30 minutes', NOW())"`.
+   `micromegas-query "SELECT count(*) FROM perfetto_trace_chunks('<pid>', 'thread', NOW() - INTERVAL '30 minutes', NOW())" --begin 30m`.
 3. Expected: in `/tmp/analytics.log`, each `[PARTITION_WRITE_COMMIT] view=blocks/<pid>` time
    range appears once. On the current branch it appears up to once per thread, with the same range
    repeated.
