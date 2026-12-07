@@ -88,6 +88,13 @@ loop {
   scaled by `0.5 + 0.5 × jitter`. It is pure, so the schedule is unit-tested. Jitter keeps waiters
   on the same key, within and across replicas, from retrying in lockstep. There is no give-up
   deadline: cancelling the query ends the loop.
+- Before calling `acquire_refresh_lock`, the refresher takes an owned permit from a per-process
+  `Arc<Semaphore>` (`DataLakeConnection::refresh_lock_permits`, built in `connect_to_data_lake` /
+  `connect_to_remote_data_lake` with `max(1, max_connections / 2)` permits, so no new knob). It
+  waits for the permit holding no connection, and the permit is stored in the `RefreshLock` and
+  released with it. The cap keeps a second acquire (re-settle, existence check,
+  `add_file_for_cleanup`, the insert's `db_pool.begin()`) from finding the pool full of lock
+  holders. `acquire_refresh_lock` takes the permit's semaphore as an argument so #1850 reuses it.
 - `RefreshLock` wraps the `Transaction`. `release(self)` rolls back, since nothing is written in
   it, and logs a warning on failure, since the lock goes away with the session either way. Dropping
   it on cancellation queues the rollback that sqlx flushes on return to the pool (see Current
@@ -125,8 +132,9 @@ the main loop and by `resolve_conflict`'s `Stale` branch:
 1. `acquire_refresh_lock(pool, partition_lock_key(LockPurpose::OnDemandRefresh, …, unit.range))`.
 2. Re-settle the unit under the lock: `settle_units(pool, view_meta, &[pseudo_bucket], unit.range)`,
    the same call `resolve_conflict` makes today (factor out the pseudo-bucket construction).
-3. `decide_locked(unit, &grown_units, &new_rows, &seen_rows, file_schema_hash, probed_count, fresh_after) -> LockedDecision`,
-   a pure function:
+3. `pub fn decide_locked(unit, &grown_units, &new_rows, &seen_rows, file_schema_hash, probed_count, fresh_after) -> LockedDecision`
+   with `pub enum LockedDecision { Grown, Covered, Write }` (both `pub`, since the tests live in the
+   external `analytics/tests/` crate), a pure function:
    - `Grown`: the re-settled unit is not exactly `unit.range`. A concurrent writer wrote a
      differently-ranged, overlapping partition, so this lock key no longer matches.
    - `Covered`: `rewritten_since` holds, or `judge_unit` (with the probe's count and a fresh
@@ -140,9 +148,7 @@ the main loop and by `resolve_conflict`'s `Stale` branch:
 
 Main loop: for `Grown` and `Conflict`, call `resolve_conflict` as it does for a conflict today.
 `resolve_conflict` runs its `settle_units`, optional `snapshot_sources` and re-probe **without**
-holding any lock. Holding a lock across `snapshot_sources` would let a refresh of a source view
-wait while holding this view's lock. The refresh graph is acyclic, so that can't deadlock, but it
-would make every waiter on this unit wait for the source refresh too. Its `Stale` branch then
+holding any lock. Its `Stale` branch then
 calls `write_unit_locked` on the grown unit, and a second `Grown` or `Conflict` is an error, the
 same as the second conflict today.
 
@@ -150,23 +156,25 @@ A unit that went through `write_unit_locked` keeps its `Stale` verdict for `prom
 as written units do today, so promotion never uses the start-of-refresh row indices of a unit that
 was rewritten.
 
-### 5. Analytics pool size
+### 5. Database pool size
 
 The holder pins one pooled connection for the whole extract, and its insert and metadata reads
 need others, so the default of 10 starves under the observed peak of 7 concurrent per-process
 queries per replica.
 
 - `connect_to_data_lake` and `connect_to_remote_data_lake` gain a `max_connections: u32`
-  parameter. Every call site has to choose a value, which the compiler enforces. Ingestion (`telemetry-ingestion-srv`), the
-  maintenance daemon and the tests pass `DEFAULT_DB_MAX_CONNECTIONS = 10` (sqlx's current default,
-  so nothing changes for them).
+  parameter. Every call site has to choose a value, which the compiler enforces.
+- A helper `db_max_connections(default: u32) -> u32` reads `MICROMEGAS_DB_MAX_CONNECTIONS`, warning
+  and using `default` on a bad value, following the `MICROMEGAS_METADATA_CACHE_MB` pattern. Every
+  service calls it with its own default: 32 for flight-sql-srv and the monolith, 10 for
+  `telemetry-ingestion-srv` and the maintenance daemon (10 is sqlx's current default, so nothing
+  changes for them). The shared `pool_options` stays unchanged.
 - `LakehouseContext::from_env` gains the same parameter. flight-sql-srv
-  (`flight_sql_server.rs:271`) passes `analytics_db_max_connections()`. The monolith, which calls
-  `connect_to_remote_data_lake` then `LakehouseContext::from_connection`, passes it to
-  `connect_to_remote_data_lake`, and its one pool serves all roles. It reads `MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS` and
-  defaults to 32, following the `MICROMEGAS_METADATA_CACHE_MB` pattern (warn and use the default
-  on a bad value). The shared `pool_options` stays unchanged, because ingestion replicas also use
-  it and a larger value there would multiply across them.
+  (`flight_sql_server.rs:271`) and the daemon pass `db_max_connections(...)` with their defaults.
+  The monolith, which calls `connect_to_remote_data_lake` then `LakehouseContext::from_connection`,
+  passes it to `connect_to_remote_data_lake`, and its one pool serves all roles.
+- The refresh-lock semaphore of section 2 is built from the same `max_connections`, and lives on
+  `DataLakeConnection` next to `db_pool`, so every refresher in the process shares it.
 
 ## Implementation Steps
 
@@ -177,9 +185,13 @@ queries per replica.
    construction site.
 3. `on_demand_jit.rs`: `FRESHNESS_WINDOW`, the `fresh_after` argument of `judge_unit`,
    `rewritten_since`, `decide_locked`, `write_unit_locked`. Rewire the main loop and
-   `resolve_conflict`. Add the `concurrent_covered` outcome.
+   `resolve_conflict`. Add the `concurrent_covered` outcome. Update `judge_unit`'s doc comment
+   (l. 127-130): the count rule matches the daemon's `spec_is_up_to_date`, plus the `fresh_after`
+   tiling exception.
 4. Pool size: `max_connections` on `connect_to_data_lake`, `connect_to_remote_data_lake` and
-   `LakehouseContext::from_env`, `analytics_db_max_connections()`, and every call site.
+   `LakehouseContext::from_env`, `db_max_connections(default)`, and every call site. Build the
+   `refresh_lock_permits` semaphore from it in `DataLakeConnection`, and take a permit before
+   `acquire_refresh_lock` in `write_unit_locked`, held inside `RefreshLock`.
 5. Update the docs.
 6. Add a `CHANGELOG.md` entry under Unreleased.
 
@@ -194,11 +206,11 @@ queries per replica.
   `rust/ingestion/src/web_ingestion_service.rs`
 - `rust/public/src/servers/flight_sql_server.rs`, `rust/monolith/src/main.rs`,
   `rust/telemetry-maintenance-srv/src/main.rs`, `rust/telemetry-ingestion-srv/src/main.rs`
-  (passes `DEFAULT_DB_MAX_CONNECTIONS`)
+  (each passes its own default to `db_max_connections`)
 - Tests that build `PartitionFreshnessRow` or call `connect_to_data_lake`: `analytics/tests/*`,
   `ingestion/tests/*`, `public/tests/*`
 - `mkdocs/docs/admin/materialized-views.md`, `mkdocs/docs/admin/flight-sql.md`,
-  `mkdocs/docs/admin/monolith.md`, `CHANGELOG.md`
+  `mkdocs/docs/admin/monolith.md`, the ingestion and maintenance daemon admin docs, `CHANGELOG.md`
 
 ## Trade-offs
 
@@ -215,8 +227,7 @@ queries per replica.
 - **Namespaced refresh key vs. running the insert inside the lock's transaction.** Threading the
   transaction through `PartitionSpec::write`, `write_partition_from_rows` and
   `insert_partitions_replacing` would reuse one key, but it changes a trait that every view
-  implements. A separate key costs one hash input, and the insert lock keeps serializing writers
-  that don't take the refresh lock.
+  implements. A separate key costs one hash input.
 - **Lock on the exact unit vs. on the whole instance.** An instance lock would make
   `resolve_conflict` unreachable, but it would also serialize disjoint units of the same instance,
   such as two dashboards on different weeks of the same process. The exact-unit lock keeps those
@@ -238,9 +249,20 @@ queries per replica.
   a snapshot that may be minutes old, and the next query catches up.
 - Set the idle-in-transaction timeout with `SET LOCAL` in the lock transaction instead of
   documenting a server requirement.
-- Make the analytics pool size an env knob (default 32) rather than a constant: replicas × the
-  limit has to fit under the server's `max_connections`, which is 100 by default.
-- Read the analytics pool size from the `MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS` env var, not from the
+- Make the pool size an env knob rather than a constant: replicas × the limit has to fit under the
+  server's `max_connections`, which is 100 by default.
+- One `MICROMEGAS_DB_MAX_CONNECTIONS` variable with per-binary defaults (32 for flight-sql-srv and
+  the monolith, 10 for ingestion and the daemon), because a high default on ingestion would
+  multiply across replicas and lose the pool cap as backpressure.
+- Cap refresh-lock holders at half the pool per process so second acquires always find a free
+  connection; the pool itself can't distinguish first from second acquires, and the resource that
+  deadlocks is per-process.
+- Clock skew between writer and reader hosts (`updated` is the writer's `Utc::now()`) is out of
+  scope, assuming NTP-synced hosts: writer ahead → units look fresh for skew + 1 s; writer behind
+  → the window never fires, but `rewritten_since` still lets waiters skip.
+- Don't hold the refresh lock across `snapshot_sources`, so waiters don't also wait on source
+  refreshes.
+- Read the pool size from the `MICROMEGAS_DB_MAX_CONNECTIONS` env var, not from the
   `settings` table (`rust/public/src/settings.rs`): the pool is built before any setting can be
   read, and sqlx fixes its size at construction.
 - No live-DB test: this is wasted work with correct results, not a bug witnessed in the wild
@@ -248,7 +270,7 @@ queries per replica.
 - Keep the insert-time advisory lock. For on-demand refreshers it is redundant, since they insert
   exactly the range they locked. But `insert_partition` is shared with the daemon, the JIT views,
   merges and promotion, which take no refresh lock and rely on it to replace each other instead of
-  failing with `PartitionOverlapConflict`. It can only go once every writer takes a build lock.
+  failing with `PartitionOverlapConflict`.
 - The pre-extract lock covers on-demand views only. InsertTime JIT views (`measures`,
   `log_entries`, …) carry most per-process traffic and duplicate their own extract the same way.
   #1850 tracks that, locking per bucket and reusing `acquire_refresh_lock`. EventTime JIT views,
@@ -263,12 +285,15 @@ queries per replica.
     extract. The others wait for it and skip the bucket. A bucket written less than a second ago
     counts as fresh.
   - Add a bullet on connections: each in-progress extract holds one database connection, the
-    analytics pool defaults to 32 connections per flight-sql-srv or monolith process
-    (`MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS`), and replicas × that value plus ingestion and
-    maintenance must fit under the server's `max_connections`.
+    pool defaults to 32 connections per flight-sql-srv or monolith process and 10 per ingestion or
+    maintenance process (`MICROMEGAS_DB_MAX_CONNECTIONS`), at most half of a process's pool can be
+    held by extracts at once, and the sum over all replicas and services must fit under the
+    server's `max_connections`. That budget also includes flight-sql-srv's dedicated key-store
+    pools (up to 3 pools of up to 4 connections each) and the monolith's ingestion-auth pool.
 - `mkdocs/docs/admin/flight-sql.md` and `mkdocs/docs/admin/monolith.md`: add
-  `MICROMEGAS_ANALYTICS_DB_MAX_CONNECTIONS` (default 32) to the env-var tables.
-- `CHANGELOG.md`: the behavior change, the new env var, the new
+  `MICROMEGAS_DB_MAX_CONNECTIONS` (default 32) to the env-var tables. Add it (default 10) to the
+  ingestion and maintenance daemon admin docs' env-var tables.
+- `CHANGELOG.md`: the behavior change, the new `MICROMEGAS_DB_MAX_CONNECTIONS` env var, the new
   `on_demand_jit{outcome="concurrent_covered"}` outcome, and no SQL changes. **Minor breaking
   change:** `connect_to_data_lake`, `connect_to_remote_data_lake` and `LakehouseContext::from_env`
   take `max_connections`, `PartitionFreshnessRow` gains `updated`, and `judge_unit` takes
@@ -290,6 +315,8 @@ No-DB unit tests, under `rust/analytics/tests/`:
     differ and `updated` is older than the window; unchanged rows with a matching count →
     `Covered`; unchanged rows with a mismatched count → `Write`.
 - `write_partition_tests.rs`
+  - refresh-lock permits: a helper computing the permit count gives `max(1, n / 2)` (1 for n = 1,
+    16 for n = 32).
   - `refresh_lock_delay`: 50 ms at attempt 0 with jitter 1.0, half that with jitter 0.0, doubling
     per attempt, capped at 2 s, no overflow at large attempts.
   - `partition_lock_key`: `Insert` and `OnDemandRefresh` give different keys for the same view,
@@ -300,10 +327,12 @@ No-DB unit tests, under `rust/analytics/tests/`:
 Lock behavior across sessions, connection usage while waiting, and release on cancellation depend
 on Postgres, so the repo rule keeps them out of automated tests.
 
-1. `python3 local_test_env/ai_scripts/start_services.py` and
-   `python3 local_test_env/ai_scripts/run_generator.py`, so ingestion is continuous.
-2. Pick a process with several threads:
-   `micromegas-query "SELECT process_id FROM processes ORDER BY start_time DESC LIMIT 1" --begin 1h`.
+1. `python3 local_test_env/ai_scripts/start_services.py`, then
+   `python3 local_test_env/ai_scripts/run_generator.py` (one finite run of 5000 tasks on 8 threads).
+   `start_services.py` sets `MICROMEGAS_TELEMETRY_URL` and `MICROMEGAS_FLUSH_PERIOD=5`, so the
+   services send their own telemetry and global `blocks` keep landing after the generator exits.
+2. Pick the generator's process, which has several threads:
+   `micromegas-query "SELECT process_id FROM processes WHERE exe LIKE '%generator%' ORDER BY start_time DESC LIMIT 1" --begin 1h`.
 3. Fire 8 concurrent `micromegas-query "SELECT count(*) FROM view_instance('blocks', '<pid>')" --begin 1h`
    calls from a Python script, using thread-pool workers. Expected: in `/tmp/analytics.log`, one
    `[PARTITION_WRITE_START] view=blocks/<pid>` per unit, not one per query. The
