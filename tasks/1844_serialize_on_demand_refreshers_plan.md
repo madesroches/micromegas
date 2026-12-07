@@ -19,8 +19,8 @@ global `blocks` keep landing.
 ## Current State
 
 - `rust/analytics/src/lakehouse/on_demand_jit.rs`
-  - `update_on_demand_view` (l. 588) plans units with `settle_units` (l. 330), snapshots sources
-    once with `snapshot_sources` (l. 355), then, for each unit, calls `probe_unit` (l. 400) and
+  - `update_on_demand_view` (l. 588) plans units with `settle_units` (l. 325), snapshots sources
+    once with `snapshot_sources` (l. 355), then, for each unit, calls `probe_unit` (l. 404) and
     `write_stale_unit` (l. 427) when the unit is stale. Every unit is judged against the `rows`
     fetched at the start.
   - `judge_unit` (l. 131): `Covered` iff the unit has rows, every row has the current
@@ -52,7 +52,8 @@ global `blocks` keep landing.
 - `rust/ingestion/src/data_lake_connection.rs`: `connect_to_data_lake` (l. 335) builds the pool
   with `pool_options(policy)` (l. 249) and sqlx defaults (`max_connections = 10`,
   `acquire_timeout = 30 s`). `rust/ingestion/src/remote_data_lake.rs` `connect_to_remote_data_lake`
-  (l. 46) does the same for the monolith. `LakehouseContext::from_env` (`lakehouse_context.rs:75`)
+  (l. 46), used by the monolith and telemetry-ingestion-srv (`main.rs:50`), builds its pool with
+  `read_write_pool_options()` (l. 57) instead. `LakehouseContext::from_env` (`lakehouse_context.rs:76`)
   calls `connect_to_data_lake` for both flight-sql-srv (`WritablePolicy::Prefer`) and the
   maintenance daemon (`Require`).
 - Callers of `update_on_demand_view`: `ProcessBlocksView::jit_update` (`process_blocks_view.rs:209`)
@@ -158,16 +159,19 @@ the main loop and by `resolve_conflict`'s `Stale` branch:
    `Grown`, or `Conflict` (a `PartitionOverlapConflict` from the insert). For `Grown` and
    `Conflict`, the lock is released before returning.
 
-The holder thus needs one connection for the whole unit, so holders can't each wait on a second
-acquire from a pool they fill (a hold-and-wait deadlock that ends at sqlx's 30 s
-`acquire_timeout`):
+The holder runs its re-settle, existence check and insert on the one connection it holds, so the
+common path needs no second acquire from a pool the holders fill:
 
 - `insert_partition` and `insert_partitions_replacing` take `conn: &mut PgConnection` instead of
   `lake.db_pool.begin()`, and open their transaction with `conn.begin()`. On a fresh pooled
   connection that is `BEGIN`; on the lock's connection sqlx issues `SAVEPOINT`. The insert lock is
   taken inside the savepoint, on the same session as the refresh lock, and both are released at
-  the outer commit. Their `delete_if_orphan` cleanup takes a connection for its existence check
-  (is the file referenced?) and runs it on `conn` too.
+  the outer commit. Their `delete_if_orphan` cleanup runs its existence check
+  (is the file referenced?) on `conn` too: `delete_if_orphan` (`pub(crate)`, so no CHANGELOG line)
+  changes from `(lake: &DataLakeConnection, file_path)` querying `&lake.db_pool` to taking a
+  `&mut PgConnection` plus the blob storage. Callers outside the lock pass a pooled connection, the
+  `Replace`-leaf failure cleanup (`on_demand_jit.rs:474`) passes `lock.conn()`, and the
+  post-commit-failure path acquires one from the pool.
 - The savepoint is what keeps the lock's transaction usable after a `PartitionOverlapConflict`:
   only the savepoint rolls back, so the orphan cleanup and the release run on the holder's own
   connection.
@@ -178,9 +182,12 @@ acquire from a pool they fill (a hold-and-wait deadlock that ends at sqlx's 30 s
   pass a pooled connection.
 - `release_empty_file`'s `add_file_for_cleanup` stays on `lake.db_pool`: the `temporary_files` row
   must survive a rollback of the lock's transaction, or the empty file would be orphaned. It is a
-  rare second acquire, which cannot deadlock because the other holders need nothing more and
-  finish. After a failed `lock.commit()`, `write_unit_locked` runs `delete_if_orphan` on the pool
-  the same way, since the lock's connection is gone.
+  rare second acquire (an empty file with bytes > 0). An extract query that calls a DB-backed UDTF
+  (`list_partitions`, `list_audience_grants`) also uses `lake.db_pool` during the extract. Either
+  can wait up to `acquire_timeout` when holders fill the pool; built-in `blocks` and plain SQL
+  extracts need no pooled connection under the lock. After a failed `lock.commit()`,
+  `write_unit_locked` runs `delete_if_orphan` on a connection acquired from the pool, since the
+  lock's connection is gone.
 
 Main loop: for `Grown` and `Conflict`, call `resolve_conflict` as it does for a conflict today.
 `resolve_conflict` runs its `settle_units`, optional `snapshot_sources` and re-probe **without**
@@ -194,13 +201,14 @@ was rewritten.
 
 ### 5. Database pool size
 
-Each holder pins one pooled connection for the whole extract and needs no other, but every other
+Each holder pins one pooled connection for the whole extract, but every other
 query still needs connections for its metadata reads, so the default of 10 is tight under the
 observed peak of 7 concurrent per-process queries per replica.
 
 - `connect_to_data_lake` and `connect_to_remote_data_lake` gain a `max_connections: u32`
   parameter. Every call site has to choose a value, which the compiler enforces.
-- A helper `db_max_connections(default: u32) -> u32` reads `MICROMEGAS_DB_MAX_CONNECTIONS`, warning
+- A helper `db_max_connections(default: u32) -> u32`, in `rust/ingestion/src/data_lake_connection.rs`
+  next to `connect_to_data_lake` (every binary depends on micromegas-ingestion), reads `MICROMEGAS_DB_MAX_CONNECTIONS`, warning
   and using `default` on a bad value, following the `MICROMEGAS_METADATA_CACHE_MB` pattern. Every
   service calls it with its own default: 32 for flight-sql-srv and the monolith, 10 for
   `telemetry-ingestion-srv` and the maintenance daemon (10 is sqlx's current default, so nothing
@@ -209,6 +217,8 @@ observed peak of 7 concurrent per-process queries per replica.
   (`flight_sql_server.rs:271`) and the daemon pass `db_max_connections(...)` with their defaults.
   The monolith, which calls `connect_to_remote_data_lake` then `LakehouseContext::from_connection`,
   passes it to `connect_to_remote_data_lake`, and its one pool serves all roles.
+  `WebIngestionService::from_env` (`web_ingestion_service.rs:276`) calls `connect_to_data_lake` and
+  passes `db_max_connections(10)`, the ingestion default.
 
 ## Implementation Steps
 
@@ -226,8 +236,8 @@ observed peak of 7 concurrent per-process queries per replica.
    the main loop and `resolve_conflict`. Add the `concurrent_covered` outcome. Update
    `judge_unit`'s doc comment (l. 127-130): the count rule matches the daemon's
    `spec_is_up_to_date`, plus the `fresh_after` tiling exception.
-4. Pool size: `max_connections` on `connect_to_data_lake`, `connect_to_remote_data_lake` and
-   `LakehouseContext::from_env`, `db_max_connections(default)`, and every call site.
+4. Pool size: `db_max_connections` in `data_lake_connection.rs`, `max_connections` on `connect_to_data_lake`, `connect_to_remote_data_lake` and
+   `LakehouseContext::from_env`, and every call site.
 5. Update the docs.
 6. Add a `CHANGELOG.md` entry under Unreleased.
 
@@ -261,13 +271,6 @@ observed peak of 7 concurrent per-process queries per replica.
 - **Transaction-scoped vs. session-scoped lock.** A session lock outlives a cancelled query on a
   connection that went back to the pool. The xact lock is released by the rollback that sqlx
   flushes on release.
-- **Insert inside the lock's transaction vs. on its own pooled transaction.** The plan does both
-  halves of the old choice: the insert runs in a savepoint of the lock's transaction, and the
-  refresh key stays namespaced, because the insert lock is still taken for writers that take no
-  refresh lock. The cost is threading a connection through `insert_partition`,
-  `insert_partitions_replacing`, `fetch_freshness_candidates` and `settle_units`, which Rust API
-  churn allows and the compiler enumerates call site by call site. It buys one connection per
-  holder.
 - **Lock on the exact unit vs. on the whole instance.** An instance lock would make
   `resolve_conflict` unreachable, but it would also serialize disjoint units of the same instance,
   such as two dashboards on different weeks of the same process. The exact-unit lock keeps those
@@ -295,11 +298,13 @@ observed peak of 7 concurrent per-process queries per replica.
   the monolith, 10 for ingestion and the daemon), because a high default on ingestion would
   multiply across replicas and lose the pool cap as backpressure.
 - The holder runs its re-settle, existence check and insert (in a savepoint) on the lock's
-  connection, so a holder needs one connection and the pool can't deadlock; `add_file_for_cleanup`
+  connection, so a holder normally needs one connection; `add_file_for_cleanup`
   stays on the pool so a rollback can't orphan a file.
 - Accepted trade-off: holders can still occupy the whole pool, so an unrelated query's metadata
   read may wait for an extract to finish or fail at the 30 s acquire timeout (starvation, not
-  deadlock); no cap until that's seen in the wild.
+  deadlock). The rare second acquires (`add_file_for_cleanup` for an empty file with bytes > 0, a
+  DB-backed UDTF in an extract query) can wait up to `acquire_timeout` the same way. No cap until
+  that's seen in the wild.
 - `WriteWhole` registers through `write_file` + `insert_partition` rather than threading the
   connection into `PartitionSpec::write`: its writer runs in a `'static` spawned task that can't
   borrow the lock's transaction.
@@ -334,8 +339,9 @@ observed peak of 7 concurrent per-process queries per replica.
     pool defaults to 32 connections per flight-sql-srv or monolith process and 10 per ingestion or
     maintenance process (`MICROMEGAS_DB_MAX_CONNECTIONS`), a pool full of extracts makes other
     queries wait for one to finish, and the sum over all replicas and services must fit under the
-    server's `max_connections`. That budget also includes flight-sql-srv's dedicated key-store
-    pools (up to 3 pools of up to 4 connections each) and the monolith's ingestion-auth pool.
+    server's `max_connections`. That budget also includes the dedicated key-store
+    pools (up to 4 dedicated pools of 4 connections each for flight-sql-srv and the monolith, plus
+    telemetry-ingestion-srv's auth pool).
 - `mkdocs/docs/admin/flight-sql.md` and `mkdocs/docs/admin/monolith.md`: add
   `MICROMEGAS_DB_MAX_CONNECTIONS` (default 32) to the env-var tables. Add it (default 10) to the
   ingestion and maintenance daemon admin docs' env-var tables.
@@ -396,7 +402,10 @@ on Postgres, so the repo rule keeps them out of automated tests.
    immediately.
 7. Restart flight-sql-srv with `MICROMEGAS_DB_MAX_CONNECTIONS=2` and fire concurrent cold
    `view_instance('blocks', …)` queries over 4 different processes (the generator and the
-   services). Expected: every query completes, with no acquire timeout in `/tmp/analytics.log`.
+   services). Expected: every query completes, with no acquire timeout in `/tmp/analytics.log`. With a pool of
+   2 and four keys, two queries wait in `pool.begin()` inside `acquire_refresh_lock` for up to the
+   30 s `acquire_timeout`, so this assumes each cold extract finishes in under 30 s (true for local
+   generator data); a longer one hits the accepted acquire-timeout starvation.
 
 ## Open Questions
 
