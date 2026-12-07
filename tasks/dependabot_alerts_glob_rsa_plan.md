@@ -78,6 +78,7 @@ Do not use a git dependency or `[patch]` on unreleased `openidconnect` `main`: i
 - The `rsa` alert is tracked under #1246 (per `audit.toml`); no new issue.
 - A git dependency on `openidconnect` `main` was rejected.
 - The `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` ignores stay: `openidconnect` 4.1.0 and `jsonwebtoken` 12.0.0 are released and clear both advisories, but the bump is held back because `multiple-versions = "deny"` in `rust/deny.toml` rejects the duplicate `rsa` (0.9 and 0.10), `hmac` and `signature` crates it would add. They clear with an `openidconnect` release on `rsa ^0.10`.
+- AFK: Keep the RUSTSEC-2026-0387 and RUSTSEC-2026-0620 ignores and do not bump `openidconnect`/`jsonwebtoken` on this branch (the most conservative option; it avoids new `deny.toml` skips and still fixes the glob alerts), revisiting when an `openidconnect` release on `rsa ^0.10` ships.
 
 ## Documentation
 `CHANGELOG.md` only. No `mkdocs/` change.
@@ -88,6 +89,3 @@ No new automated tests: dependency and build-tooling changes only, and the check
 - Root, grafana workspace: `yarn workspace micromegas-micromegas-datasource build`, which runs `getEntries()` through the new `glob` call, and its `typecheck` and `lint` scripts. Run tests with `yarn workspace micromegas-micromegas-datasource test:ci --coverage` (the `test` script is interactive `jest --watch --onlyChanged` and does not cover `test-exclude`). Coverage fails on main today (the root resolution `"minimatch": "^11.0.8"` breaks `test-exclude@6`) and should pass after the `test-exclude@8` resolution.
 - `welcome`: `yarn lint` plus `yarn eslint . --cache --cache-location /tmp/welcome-eslintcache` (only proves the rimraf module loads; flat-cache's `del()`/`destroy()` are what call `rimraf.sync`; the temp location avoids leaving an untracked `welcome/.eslintcache`), then `yarn build`. Directly check rimraf with a node call: `require('rimraf').sync(<tmpfile>, { glob: false })`.
 - After merge, confirm GitHub re-scans and alerts 752, 753, and 754 close. Do not dismiss anything that stays open, including alert 751.
-
-## Open Questions
-- Should this branch clear RUSTSEC-2026-0387 and RUSTSEC-2026-0620 now, by bumping to `openidconnect` 4.1.0 and `jsonwebtoken` 12.0.0 and adding `deny.toml` skips for the duplicate `rsa`, `hmac` and `signature` crates, or keep the ignores until an `openidconnect` release on `rsa ^0.10`?
