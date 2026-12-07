@@ -2216,3 +2216,110 @@ describe('useCellExecution admin mode', () => {
     expect(mockStreamQuery).not.toHaveBeenCalled()
   })
 })
+
+describe('useCellExecution run time range', () => {
+  const relativeRange = { from: 'now-7d', to: 'now' }
+  const macroSql = "SELECT * FROM logs WHERE time >= '$from' AND time <= '$to'"
+  const noEngineVars = { current: {} as Record<string, never> }
+
+  function tableCell(name: string, extra: Partial<CellConfig> = {}): CellConfig {
+    return { type: 'table', name, sql: macroSql, layout: { height: 'auto' }, ...extra } as CellConfig
+  }
+
+  function render(cells: CellConfig[]) {
+    return renderHook(() =>
+      useCellExecution({
+        cells,
+        rawTimeRange: relativeRange,
+        variableValuesRef: noEngineVars,
+        setVariableValue: vi.fn(),
+        refreshTrigger: 0,
+        dataSource: 'remote',
+        engine: null,
+      })
+    )
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2024-06-01T12:00:00Z'))
+    // Advance the clock on every query so per-cell resolution of `now` would drift
+    mockStreamQuery.mockImplementation(() => {
+      vi.setSystemTime(Date.now() + 5000)
+      return createSuccessResults()
+    })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('shares one resolved range across every cell of a run', async () => {
+    const { result } = render([tableCell('A'), tableCell('B'), tableCell('C')])
+    mockStreamQuery.mockClear()
+    await act(async () => {
+      await result.current.executeFromCell(0)
+    })
+    const calls = mockStreamQuery.mock.calls.map((c) => c[0])
+    expect(calls).toHaveLength(3)
+    for (const call of calls) {
+      expect(call.begin).toBe(calls[0].begin)
+      expect(call.end).toBe(calls[0].end)
+      expect(call.params).toEqual(calls[0].params)
+      expect(call.sql).toContain(`'${calls[0].begin}'`)
+      expect(call.sql).toContain(`'${calls[0].end}'`)
+    }
+  })
+
+  it('resolves a new now for each run', async () => {
+    const { result } = render([tableCell('A'), tableCell('B')])
+    mockStreamQuery.mockClear()
+    await act(async () => {
+      await result.current.executeFromCell(0)
+    })
+    const firstEnd = mockStreamQuery.mock.calls[0][0].end
+    mockStreamQuery.mockClear()
+    await act(async () => {
+      await result.current.executeFromCell(0)
+    })
+    const secondEnd = mockStreamQuery.mock.calls[0][0].end
+    expect(new Date(secondEnd).getTime()).toBeGreaterThan(new Date(firstEnd).getTime())
+  })
+
+  it('resolves a fresh range for a single executeCell', async () => {
+    const { result } = render([tableCell('A'), tableCell('B')])
+    mockStreamQuery.mockClear()
+    await act(async () => {
+      await result.current.executeFromCell(0)
+    })
+    const runEnd = mockStreamQuery.mock.calls[0][0].end
+    mockStreamQuery.mockClear()
+    await act(async () => {
+      await result.current.executeCell(1)
+    })
+    expect(new Date(mockStreamQuery.mock.calls[0][0].end).getTime()).toBeGreaterThan(
+      new Date(runEnd).getTime()
+    )
+  })
+
+  it('keeps a per-cell override while other cells share the run range', async () => {
+    const override = { from: '2023-06-01T00:00:00.000Z', to: '2023-06-02T00:00:00.000Z' }
+    const { result } = render([
+      tableCell('A'),
+      tableCell('B', { timeRange: override }),
+      tableCell('C'),
+    ])
+    mockStreamQuery.mockClear()
+    await act(async () => {
+      await result.current.executeFromCell(0)
+    })
+    const calls = mockStreamQuery.mock.calls.map((c) => c[0])
+    expect(calls).toHaveLength(3)
+    expect(calls[1].begin).toBe(override.from)
+    expect(calls[1].end).toBe(override.to)
+    expect(calls[2].begin).toBe(calls[0].begin)
+    expect(calls[2].end).toBe(calls[0].end)
+    expect(calls[0].end).not.toBe(override.to)
+  })
+})
