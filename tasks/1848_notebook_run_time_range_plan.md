@@ -61,16 +61,23 @@ The run-fixed comment on `runAdminMode` is broadened to cover both fields.
 
 1. `useCellExecution.ts`: add the `RunOptions` type, change `runCell`'s signature, remove the
    in-cell `getTimeRangeForApi` call, update the two call sites and the three `useCallback` dep
-   lists as above. Update the `rawTimeRange` param doc comment ("resolved once per run").
+   lists as above. Update the `rawTimeRange` param doc comment ("resolved once per run"). Delete
+   the "Resolve relative time range to absolute times fresh at execution time" comment (~line 252)
+   together with the removed call, and reword the try-block comment (~268-271) that says it
+   "Shadows `globalTimeRange` under the original `timeRange` name" to refer to
+   `run.globalTimeRange`.
 2. `__tests__/useCellExecution.test.ts`: add the tests below.
-3. `mkdocs/docs/web-app/notebooks/execution.md` (Relative vs. Absolute): say relative ranges are
-   evaluated once per run and shared by every cell in that run.
+3. `mkdocs/docs/web-app/notebooks/execution.md` (Relative vs. Absolute): say the notebook's global
+   relative range is resolved once per run and shared by every cell that doesn't override it;
+   per-cell relative overrides resolve when each cell runs.
+4. `CHANGELOG.md`: add a `* **Notebooks:** ... (#1848)` line under `## Unreleased`.
 
 ## Files to Modify
 
 - `analytics-web-app/src/lib/screen-renderers/useCellExecution.ts`
 - `analytics-web-app/src/lib/screen-renderers/__tests__/useCellExecution.test.ts`
 - `mkdocs/docs/web-app/notebooks/execution.md`
+- `CHANGELOG.md`
 
 ## Trade-offs
 
@@ -82,8 +89,6 @@ The run-fixed comment on `runAdminMode` is broadened to cover both fields.
   `NotebookRenderer` state would also fix the display of `$from`/`$to` elsewhere, but changes far
   more surface than the issue asks for; the run is the unit the issue defines.
 
-## Decisions
-
 ## Documentation
 
 - `mkdocs/docs/web-app/notebooks/execution.md` — the Relative vs. Absolute bullet.
@@ -92,7 +97,12 @@ The run-fixed comment on `runAdminMode` is broadened to cover both fields.
 
 Unit tests in `useCellExecution.test.ts` (existing `mockStreamQuery` harness), using
 `vi.useFakeTimers({ toFake: ['Date'] })` + `vi.setSystemTime`, with the `mockStreamQuery`
-implementation advancing the system clock by a few seconds on each call so drift would be visible:
+implementation advancing the system clock by a few seconds on each call so drift would be visible.
+Setup: pass `engine: null` (avoids the extra mount auto-run) and a non-`notebook` data source
+(per-cell override is ignored for `notebook`-source cells), and call `executeFromCell` by hand. Use
+`mockImplementation(() => { vi.setSystemTime(Date.now() + 5000); return createSuccessResults() })`
+rather than `mockReturnValue` (which reuses one generator), clear mock calls before the second
+run, and call `vi.useRealTimers()` in `afterEach`.
 
 1. **Multi-cell run shares one range**: three table cells with `rawTimeRange`
    `{ from: 'now-7d', to: 'now' }` and SQL referencing `'$from'`/`'$to'`; `executeFromCell(0)`;
