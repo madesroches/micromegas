@@ -164,8 +164,6 @@ impl BlockPartitionSpec {
         )
         .await?;
 
-        // Allow empty source data - write_partition_from_rows will create
-        // an empty partition record if no data is sent through the channel
         // An empty source closes the channel to create an empty partition
         if self.source_data.is_empty() {
             drop(tx);

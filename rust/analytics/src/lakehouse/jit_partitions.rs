@@ -1599,7 +1599,7 @@ async fn write_bucket_locked(
                 }
             }
         }
-        for partition in &written {
+        for (i, partition) in written.iter().enumerate() {
             let inserted = insert_partition(
                 lake,
                 lock.conn(),
@@ -1614,7 +1614,14 @@ async fn write_bucket_locked(
                 if deadlock {
                     record_outcome("deadlock");
                 }
-                abandon_bucket(lake, lock, &written).await;
+                // insert_partition already deleted the failing partition's file
+                let others: Vec<Partition> = written
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                abandon_bucket(lake, lock, &others).await;
                 if deadlock || is_overlap_conflict(&e) {
                     return Ok(BucketOutcome::Conflict);
                 }
@@ -1762,7 +1769,7 @@ pub async fn update_insert_time_jit_view(
                 &doomed,
             )
             .await
-            .with_context(|| "write_bucket_locked")?;
+            .with_context(|| "write_bucket_with_retry")?;
         }
         for spec in &bucket.specs {
             same_run_ranges.push(blocks_insert_time_range(&spec.blocks)?);
