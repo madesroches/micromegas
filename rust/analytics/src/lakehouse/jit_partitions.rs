@@ -32,13 +32,18 @@ use super::{
     blocks_view::BlocksView,
     jit_promotion::{promote_closed_buckets, promotion_candidates},
     lakehouse_context::LakehouseContext,
+    on_demand_jit::is_overlap_conflict,
+    partition::Partition,
     partition_ladder::{
         BucketCount, LADDER, PlannedBucket, align_outward, plan_buckets, select_rung,
     },
     partition_source_data::{PartitionSourceBlock, SourceDataBlocksInMemory},
     process_blocks_view::ProcessBlocksView,
-    view::{View, ViewMetadata},
-    write_partition::{PartitionOverlapConflict, RetireMatch},
+    view::{PartitionSpec, View, ViewMetadata},
+    write_partition::{
+        LockPurpose, RefreshLock, RetireMatch, acquire_refresh_lock, delete_orphans_pooled,
+        insert_partition, log_and_warm_committed, partition_lock_key,
+    },
 };
 use crate::{
     dfext::{
@@ -47,7 +52,7 @@ use crate::{
     },
     lakehouse::{
         partition_cache::PartitionCache, partition_source_data::hash_to_object_count,
-        query::query_partitions, view::PartitionSpec,
+        query::query_partitions,
     },
     metadata::{
         ProcessMetadata, StreamMetadata, block_from_batch_row, stream_metadata_from_batch_row,
@@ -1225,13 +1230,30 @@ pub enum Coverage {
     Stale { retire_match: RetireMatch },
 }
 
-/// What to do after a mandatory write lost an overlap race.
+/// What a refresher does with a stale bucket once it holds the bucket's refresh lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConflictRetry {
+pub enum BucketDecision {
     /// A concurrent writer already covers the bucket.
-    Drop,
-    /// Write again, retiring with this mode.
-    Retry { retire_match: RetireMatch },
+    Skip,
+    /// Write the bucket's specs, retiring with this mode.
+    Write { retire_match: RetireMatch },
+}
+
+/// What `write_bucket_locked` did with a bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BucketOutcome {
+    Written,
+    Skipped,
+    /// The insert lost an overlap race or a deadlock; nothing was committed.
+    Conflict,
+}
+
+/// The coverage verdict of every bucket, and the run-start rows that writing the stale ones
+/// retires.
+pub struct BucketCoverage {
+    /// Parallel to the buckets.
+    pub verdicts: Vec<Coverage>,
+    pub doomed: Vec<PartitionFreshnessRow>,
 }
 
 /// A bucket's specs boiled down to what coverage needs.
@@ -1362,12 +1384,13 @@ fn judge_bucket(
 /// covered to stale, so the loop ends in at most `buckets.len()` passes, and the query that
 /// triggers the writes never reads a bucket its own writes just emptied.
 ///
-/// `buckets` are ascending and non-overlapping; returns verdicts parallel to them. Does no I/O.
+/// `buckets` are ascending and non-overlapping; returns verdicts parallel to them, and the rows the
+/// final verdicts' writes retire. Does no I/O.
 pub fn resolve_bucket_coverage(
     buckets: &[JitBucket],
     view_meta: &ViewMetadata,
     candidates: &[PartitionFreshnessRow],
-) -> Result<Vec<Coverage>> {
+) -> Result<BucketCoverage> {
     let facts: Vec<BucketFacts> = buckets.iter().map(bucket_facts).collect::<Result<_>>()?;
     let mut verdicts: Vec<Coverage> = facts
         .iter()
@@ -1409,81 +1432,260 @@ pub fn resolve_bucket_coverage(
             }
         }
         if !changed {
-            return Ok(verdicts);
+            let doomed = candidates
+                .iter()
+                .zip(&doomed)
+                .filter(|(_, doomed)| **doomed)
+                .map(|(row, _)| row.clone())
+                .collect();
+            return Ok(BucketCoverage { verdicts, doomed });
         }
     }
 }
 
-/// Decides what to do with a bucket whose write hit the no-overlap constraint, from the rows
-/// fetched again afterwards. A concurrent writer that committed after the first retire SELECT is
-/// listed in `refetched`, so the retry's retire mode is derived from it.
-pub fn decide_conflict_retry(
+fn same_row(a: &PartitionFreshnessRow, b: &PartitionFreshnessRow) -> bool {
+    a.begin_insert_time == b.begin_insert_time
+        && a.end_insert_time == b.end_insert_time
+        && a.updated == b.updated
+}
+
+/// Decides what to do with a stale bucket under its refresh lock, from the rows read under it.
+/// The retire mode of a write comes from `refetched`, so a row committed since the run started is
+/// accounted for.
+///
+/// `doomed` lists the run-start rows this run's other writes retire. A bucket covered only by a
+/// straddling row in `doomed` is written anyway: the row is about to go, and the bucket would be
+/// left with none. A covering straddler outside `doomed` was committed after the run started and
+/// stays.
+pub fn decide_locked_bucket(
     bucket: &JitBucket,
     view_meta: &ViewMetadata,
     refetched: &[PartitionFreshnessRow],
-) -> Result<ConflictRetry> {
+    doomed: &[PartitionFreshnessRow],
+) -> Result<BucketDecision> {
     let facts = bucket_facts(bucket)?;
-    Ok(
-        match judge_bucket(&facts, view_meta, refetched, refetched)? {
-            Coverage::Covered => ConflictRetry::Drop,
-            Coverage::Stale { retire_match } => ConflictRetry::Retry { retire_match },
-        },
-    )
+    if let Coverage::Stale { retire_match } = judge_bucket(&facts, view_meta, refetched, refetched)?
+    {
+        return Ok(BucketDecision::Write { retire_match });
+    }
+    let straddler_doomed = refetched.iter().any(|r| {
+        RangeConvention::BlockHull.row_intersects(r, facts.range)
+            && !RangeConvention::BlockHull.row_inside(r, facts.range)
+            && doomed.iter().any(|d| same_row(d, r))
+    });
+    Ok(if straddler_doomed {
+        BucketDecision::Write {
+            retire_match: RetireMatch::Overlap,
+        }
+    } else {
+        BucketDecision::Skip
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_spec_with_conflict_retry(
+/// True when `err` is a Postgres deadlock victim abort (SQLSTATE `40P01`).
+pub fn is_deadlock(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<sqlx::Error>())
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|db_err| db_err.code())
+        .is_some_and(|code| code == "40P01")
+}
+
+fn record_outcome(outcome: &'static str) {
+    imetric!("insert_time_jit", "count", outcome = outcome, 1_u64);
+}
+
+/// Rolls back a bucket's uncommitted inserts and deletes its files, which no row references.
+async fn abandon_bucket(lake: &DataLakeConnection, lock: RefreshLock, partitions: &[Partition]) {
+    lock.release().await;
+    delete_orphans_pooled(lake, partitions).await;
+}
+
+/// Writes a stale bucket under its refresh lock, so one of several concurrent refreshers extracts
+/// the bucket and the others skip it once it commits. Under the lock it reads the bucket's rows
+/// again and decides; the files are written unregistered, then every spec is inserted and
+/// committed on the lock's connection, all in one task that outlives a cancelled query, so a
+/// bucket appears all at once and a written file is never left unreferenced.
+async fn write_bucket_locked(
     lakehouse: &LakehouseContext,
     view: &dyn View,
     view_meta: &ViewMetadata,
     bucket: &JitBucket,
-    spec: &SourceDataBlocksInMemory,
-    retire_match: RetireMatch,
     same_run_ranges: &[TimeRange],
     block_processors: &Arc<BlockProcessorMap>,
-) -> Result<()> {
-    let attempt = |retire_match: RetireMatch| {
-        write_partition_from_blocks(
-            lakehouse.lake().clone(),
-            view_meta.clone(),
-            view.get_file_schema(),
-            spec.clone(),
-            block_processors.clone(),
-            retire_match,
-            same_run_ranges.to_vec(),
-        )
-    };
-    let err = match attempt(retire_match).await {
-        Ok(()) => return Ok(()),
-        Err(err) => err,
-    };
-    if !err
-        .chain()
-        .any(|e| e.downcast_ref::<PartitionOverlapConflict>().is_some())
-    {
-        return Err(err);
-    }
+    doomed: &[PartitionFreshnessRow],
+) -> Result<BucketOutcome> {
+    let lake = lakehouse.lake();
     let facts = bucket_facts(bucket)?;
-    let refetched = fetch_freshness_candidates(
-        &mut *lakehouse.lake().db_pool.acquire().await?,
+    let key = partition_lock_key(
+        LockPurpose::Refresh,
+        &view_meta.view_set_name,
+        &view_meta.view_instance_id,
+        facts.range.begin,
+        facts.range.end,
+    );
+    let mut lock = acquire_refresh_lock(&lake.db_pool, key).await?;
+    let refetched = match fetch_freshness_candidates(
+        lock.conn(),
         view_meta,
         TimeRange::new(
             facts.range.begin.min(facts.hull.begin),
             facts.range.end.max(facts.hull.end),
         ),
     )
-    .await?;
-    match decide_conflict_retry(bucket, view_meta, &refetched)? {
-        ConflictRetry::Drop => {
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            lock.release().await;
+            return Err(e);
+        }
+    };
+    let retire_match = match decide_locked_bucket(bucket, view_meta, &refetched, doomed) {
+        Ok(BucketDecision::Skip) => {
+            lock.release().await;
             info!(
-                "bucket [{}, {}) is now covered by a concurrent writer: dropping write",
+                "bucket [{}, {}) is covered by a concurrent writer: skipping",
                 facts.range.begin.to_rfc3339(),
                 facts.range.end.to_rfc3339()
             );
-            Ok(())
+            return Ok(BucketOutcome::Skipped);
         }
-        ConflictRetry::Retry { retire_match } => attempt(retire_match).await,
+        Ok(BucketDecision::Write { retire_match }) => retire_match,
+        Err(e) => {
+            lock.release().await;
+            return Err(e);
+        }
+    };
+
+    let logger: Arc<dyn crate::response_writer::Logger> = Arc::new(ResponseWriter::new(None));
+    let mut block_specs = Vec::with_capacity(bucket.specs.len());
+    for spec in &bucket.specs {
+        match make_block_spec(
+            view_meta,
+            view.get_file_schema(),
+            spec,
+            block_processors,
+            retire_match,
+            same_run_ranges,
+        ) {
+            Ok(block_spec) => block_specs.push(block_spec),
+            Err(e) => {
+                lock.release().await;
+                return Err(e);
+            }
+        }
     }
+
+    let task_lake = lake.clone();
+    let task_ranges = same_run_ranges.to_vec();
+    let outcome = spawn_with_context(async move {
+        let lake = &task_lake;
+        let mut ranges = task_ranges;
+        let mut written: Vec<Partition> = Vec::with_capacity(block_specs.len());
+        for block_spec in &block_specs {
+            match block_spec
+                .write_file(lake.clone(), logger.clone())
+                .await
+                .with_context(|| "block_spec.write_file")
+            {
+                Ok(partition) => written.push(partition),
+                Err(e) => {
+                    abandon_bucket(lake, lock, &written).await;
+                    return Err(e);
+                }
+            }
+        }
+        for (i, partition) in written.iter().enumerate() {
+            let inserted = insert_partition(
+                lake,
+                lock.conn(),
+                partition,
+                retire_match,
+                &ranges,
+                logger.clone(),
+            )
+            .await;
+            if let Err(e) = inserted {
+                let deadlock = is_deadlock(&e);
+                if deadlock {
+                    record_outcome("deadlock");
+                }
+                // insert_partition already deleted the failing partition's file
+                let others: Vec<Partition> = written
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                abandon_bucket(lake, lock, &others).await;
+                if deadlock || is_overlap_conflict(&e) {
+                    return Ok(BucketOutcome::Conflict);
+                }
+                return Err(e);
+            }
+            ranges.push(TimeRange::new(
+                partition.begin_insert_time(),
+                partition.end_insert_time(),
+            ));
+        }
+        if let Err(e) = lock.commit().await {
+            // The commit may still have been applied server-side: delete only files no row
+            // references.
+            delete_orphans_pooled(lake, &written).await;
+            return Err(e);
+        }
+        log_and_warm_committed(lake, &written);
+        record_outcome("written");
+        Ok(BucketOutcome::Written)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("bucket insert task failed: {e}"))??;
+    Ok(outcome)
+}
+
+/// Calls `write_bucket_locked`, and again after a conflict, which re-reads the bucket's rows under
+/// the lock and re-judges it. A deadlock victim can re-read before the winner commits and lose an
+/// overlap race once more, so two re-runs are allowed.
+async fn write_bucket_with_retry(
+    lakehouse: &LakehouseContext,
+    view: &dyn View,
+    view_meta: &ViewMetadata,
+    bucket: &JitBucket,
+    same_run_ranges: &[TimeRange],
+    block_processors: &Arc<BlockProcessorMap>,
+    doomed: &[PartitionFreshnessRow],
+) -> Result<()> {
+    const MAX_CONFLICT_RETRIES: usize = 2;
+    for attempt in 0..=MAX_CONFLICT_RETRIES {
+        match write_bucket_locked(
+            lakehouse,
+            view,
+            view_meta,
+            bucket,
+            same_run_ranges,
+            block_processors,
+            doomed,
+        )
+        .await?
+        {
+            BucketOutcome::Written => return Ok(()),
+            BucketOutcome::Skipped => {
+                record_outcome(if attempt == 0 {
+                    "concurrent_covered"
+                } else {
+                    "conflict_dropped"
+                });
+                return Ok(());
+            }
+            BucketOutcome::Conflict => {}
+        }
+    }
+    anyhow::bail!(
+        "bucket [{}, {}) kept conflicting with concurrent writers",
+        bucket.planned.range.begin.to_rfc3339(),
+        bucket.planned.range.end.to_rfc3339()
+    )
 }
 
 /// Brings an `InsertTime` JIT view of one process up to date for `query_range`: sizes buckets from
@@ -1528,28 +1730,28 @@ pub async fn update_insert_time_jit_view(
         "sql_select_freshness_candidates"
     )
     .await?;
-    let verdicts = resolve_bucket_coverage(&buckets, &view_meta, &candidates)
-        .with_context(|| "resolve_bucket_coverage")?;
+    let BucketCoverage { verdicts, doomed } =
+        resolve_bucket_coverage(&buckets, &view_meta, &candidates)
+            .with_context(|| "resolve_bucket_coverage")?;
 
     // Insert ranges this run already handled, so a later `Overlap` retire never retires a row of
     // this same run -- see `RetireMatch::Overlap`'s docs.
     let mut same_run_ranges: Vec<TimeRange> = vec![];
     for (bucket, verdict) in buckets.iter().zip(&verdicts) {
+        if matches!(verdict, Coverage::Stale { .. }) {
+            write_bucket_with_retry(
+                &lakehouse,
+                view.as_ref(),
+                &view_meta,
+                bucket,
+                &same_run_ranges,
+                &block_processors,
+                &doomed,
+            )
+            .await
+            .with_context(|| "write_bucket_with_retry")?;
+        }
         for spec in &bucket.specs {
-            if let Coverage::Stale { retire_match } = verdict {
-                write_spec_with_conflict_retry(
-                    &lakehouse,
-                    view.as_ref(),
-                    &view_meta,
-                    bucket,
-                    spec,
-                    *retire_match,
-                    &same_run_ranges,
-                    &block_processors,
-                )
-                .await
-                .with_context(|| "write_partition_from_blocks")?;
-            }
             same_run_ranges.push(blocks_insert_time_range(&spec.blocks)?);
         }
     }
@@ -1583,39 +1785,32 @@ fn get_part_insert_time_range(
     Ok((range.begin, range.end))
 }
 
-/// Writes a partition from a set of blocks, retiring the rows `retire_match` selects (see
-/// `RetireMatch`; `same_run_ranges` is only meaningful for `Overlap`).
+/// Builds the spec that extracts `source_data`'s blocks, to be written with `write_file` and
+/// registered with `retire_match` (see `RetireMatch`; `same_run_ranges` is only meaningful for
+/// `Overlap`).
 ///
 /// `block_processors` keys per-block dispatch on the source block's `format`;
 /// see `BlockPartitionSpec::write` for the unknown-format behavior.
-#[span_fn]
-pub async fn write_partition_from_blocks(
-    lake: Arc<DataLakeConnection>,
-    view_metadata: ViewMetadata,
+pub fn make_block_spec(
+    view_metadata: &ViewMetadata,
     schema: Arc<Schema>,
-    source_data: SourceDataBlocksInMemory,
-    block_processors: Arc<BlockProcessorMap>,
+    source_data: &SourceDataBlocksInMemory,
+    block_processors: &Arc<BlockProcessorMap>,
     retire_match: RetireMatch,
-    same_run_ranges: Vec<TimeRange>,
-) -> Result<()> {
+    same_run_ranges: &[TimeRange],
+) -> Result<BlockPartitionSpec> {
     if source_data.blocks.is_empty() {
         anyhow::bail!("empty partition spec");
     }
     let insert_range = blocks_insert_time_range(&source_data.blocks)
         .with_context(|| "blocks_insert_time_range")?;
-    let block_spec = BlockPartitionSpec {
-        view_metadata,
+    Ok(BlockPartitionSpec {
+        view_metadata: view_metadata.clone(),
         schema,
         insert_range,
-        source_data: Arc::new(source_data),
-        block_processors,
+        source_data: Arc::new(source_data.clone()),
+        block_processors: block_processors.clone(),
         retire_match,
-        same_run_ranges,
-    };
-    let null_response_writer = Arc::new(ResponseWriter::new(None));
-    block_spec
-        .write(lake, null_response_writer)
-        .await
-        .with_context(|| "block_spec.write")?;
-    Ok(())
+        same_run_ranges: same_run_ranges.to_vec(),
+    })
 }

@@ -1,7 +1,10 @@
 use super::{
+    partition::Partition,
     partition_source_data::{PartitionBlocksSource, PartitionSourceBlock},
     view::{PartitionSpec, ViewMetadata},
-    write_partition::{PartitionRowSet, RetireMatch, write_partition_from_rows},
+    write_partition::{
+        PartitionRowSet, RetireMatch, write_partition_file, write_partition_from_rows,
+    },
 };
 use crate::{response_writer::Logger, time::TimeRange};
 use anyhow::{Context, Result};
@@ -14,6 +17,7 @@ use micromegas_tracing::prelude::*;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use tokio::{sync::mpsc::Sender, task::JoinHandle};
 
 /// BlockProcessor transforms a single block of telemetry into a set of rows
 #[async_trait]
@@ -79,6 +83,65 @@ impl PartitionSpec for BlockPartitionSpec {
 
     #[span_fn]
     async fn write(&self, lake: Arc<DataLakeConnection>, logger: Arc<dyn Logger>) -> Result<()> {
+        // Allow empty source data - write_partition_from_rows will create
+        // an empty partition record if no data is sent through the channel
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let join_handle = spawn_with_context(write_partition_from_rows(
+            lake.clone(),
+            self.view_metadata.clone(),
+            self.schema.clone(),
+            self.insert_range,
+            self.source_data.get_source_data_hash(),
+            None,
+            self.retire_match,
+            self.same_run_ranges.clone(),
+            rx,
+            logger.clone(),
+        ));
+        self.stream_blocks(lake, logger, tx, join_handle).await
+    }
+
+    /// `retire_match` and `same_run_ranges` are ignored: the caller passes them to
+    /// `insert_partition` when it registers the file.
+    #[span_fn]
+    async fn write_file(
+        &self,
+        lake: Arc<DataLakeConnection>,
+        logger: Arc<dyn Logger>,
+    ) -> Result<Partition> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task_lake = lake.clone();
+        let view_metadata = self.view_metadata.clone();
+        let schema = self.schema.clone();
+        let insert_range = self.insert_range;
+        let source_data_hash = self.source_data.get_source_data_hash();
+        let task_logger = logger.clone();
+        let join_handle = spawn_with_context(async move {
+            write_partition_file(
+                &task_lake,
+                view_metadata,
+                schema,
+                insert_range,
+                source_data_hash,
+                None,
+                rx,
+                task_logger,
+            )
+            .await
+        });
+        self.stream_blocks(lake, logger, tx, join_handle).await
+    }
+}
+
+impl BlockPartitionSpec {
+    /// Feeds the processed blocks to the writer task behind `tx` and returns its result.
+    async fn stream_blocks<T>(
+        &self,
+        lake: Arc<DataLakeConnection>,
+        logger: Arc<dyn Logger>,
+        tx: Sender<Result<PartitionRowSet>>,
+        join_handle: JoinHandle<Result<T>>,
+    ) -> Result<T> {
         let desc = format!(
             "[{}, {}] {} {}",
             self.view_metadata.view_set_name,
@@ -101,27 +164,10 @@ impl PartitionSpec for BlockPartitionSpec {
         )
         .await?;
 
-        // Allow empty source data - write_partition_from_rows will create
-        // an empty partition record if no data is sent through the channel
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let join_handle = spawn_with_context(write_partition_from_rows(
-            lake.clone(),
-            self.view_metadata.clone(),
-            self.schema.clone(),
-            self.insert_range,
-            self.source_data.get_source_data_hash(),
-            None,
-            self.retire_match,
-            self.same_run_ranges.clone(),
-            rx,
-            logger.clone(),
-        ));
-
-        // If source data is empty, just close the channel to create an empty partition
+        // An empty source closes the channel to create an empty partition
         if self.source_data.is_empty() {
             drop(tx);
-            instrument_named!(join_handle, "write_partition_from_rows_join").await??;
-            return Ok(());
+            return instrument_named!(join_handle, "write_partition_join").await?;
         }
 
         let max_size = self.source_data.get_max_payload_size() as usize;
@@ -181,7 +227,6 @@ impl PartitionSpec for BlockPartitionSpec {
             }
         }
         drop(tx);
-        instrument_named!(join_handle, "write_partition_from_rows_join").await??;
-        Ok(())
+        instrument_named!(join_handle, "write_partition_join").await?
     }
 }

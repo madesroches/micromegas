@@ -422,10 +422,10 @@ pub async fn retire_partitions(
 pub enum LockPurpose {
     /// Serializes the insert of a partition (`insert_partition`).
     Insert,
-    /// Held by an on-demand refresher for the whole extract of a unit, so concurrent refreshers
-    /// of the same unit don't each extract it. A separate key space keeps the short insert lock
-    /// of other writers from waiting on an extract.
-    OnDemandRefresh,
+    /// Held for the whole extract of a unit or bucket by a refresher, so concurrent refreshers
+    /// don't each extract it. A separate key space keeps the short insert lock of other writers
+    /// from waiting on an extract.
+    Refresh,
 }
 
 /// Generates a deterministic advisory lock key for a partition range.
@@ -532,6 +532,31 @@ pub(crate) async fn delete_orphans(
     for file_path in partitions.iter().filter_map(|p| p.file_path.as_ref()) {
         if let Err(cleanup_err) = delete_if_orphan(conn, blob_storage, file_path).await {
             warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
+        }
+    }
+}
+
+/// `delete_orphans` on a pooled connection, for callers that hold none.
+pub(crate) async fn delete_orphans_pooled(lake: &DataLakeConnection, partitions: &[Partition]) {
+    match lake.db_pool.acquire().await {
+        Ok(mut conn) => delete_orphans(&mut conn, &lake.blob_storage, partitions).await,
+        Err(e) => warn!("no connection to clean up uncommitted partition files: {e}"),
+    }
+}
+
+/// Logs each committed partition and warms its file in the cache.
+pub(crate) fn log_and_warm_committed(lake: &DataLakeConnection, partitions: &[Partition]) {
+    for partition in partitions {
+        info!(
+            "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
+            &partition.view_metadata.view_set_name,
+            &partition.view_metadata.view_instance_id,
+            partition.begin_insert_time(),
+            partition.end_insert_time(),
+            partition.file_path
+        );
+        if let Some(file_path) = &partition.file_path {
+            lake.warm_object(file_path, partition.file_size);
         }
     }
 }
@@ -643,7 +668,7 @@ async fn insert_partition_transaction(
     // differently-ranged, already-committed partition before this insert), so two concurrent
     // writers of different, overlapping ranges are instead reconciled afterwards -- by the next
     // `jit_update`'s up-to-date check for thread_spans/net_spans, by `resolve_bucket_coverage` and
-    // `write_spec_with_conflict_retry` for InsertTime JIT buckets -- not by the exclusion
+    // `write_bucket_locked` for InsertTime JIT buckets -- not by the exclusion
     // constraint; see `RetireMatch::Overlap`'s docs.
     instrument_named!(
         sqlx::query("SELECT pg_advisory_xact_lock($1);")

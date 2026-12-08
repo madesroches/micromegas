@@ -1,8 +1,8 @@
-//! Pure, no-DB unit tests for `resolve_bucket_coverage` and `decide_conflict_retry`.
+//! Pure, no-DB unit tests for `resolve_bucket_coverage`, `decide_locked_bucket` and `is_deadlock`.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use micromegas_analytics::lakehouse::jit_partitions::{
-    ConflictRetry, Coverage, JitBucket, PartitionFreshnessRow, decide_conflict_retry,
+    BucketDecision, Coverage, JitBucket, PartitionFreshnessRow, decide_locked_bucket, is_deadlock,
     resolve_bucket_coverage,
 };
 use micromegas_analytics::lakehouse::partition_ladder::PlannedBucket;
@@ -123,7 +123,15 @@ fn row_with_schema(begin: &str, end: &str, count: i64, schema: Vec<u8>) -> Parti
 }
 
 fn resolve(buckets: &[JitBucket], rows: &[PartitionFreshnessRow]) -> Vec<Coverage> {
-    resolve_bucket_coverage(buckets, &view_meta(), rows).unwrap()
+    resolve_bucket_coverage(buckets, &view_meta(), rows)
+        .unwrap()
+        .verdicts
+}
+
+fn ranges(rows: &[PartitionFreshnessRow]) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    rows.iter()
+        .map(|r| (r.begin_insert_time, r.end_insert_time))
+        .collect()
 }
 
 #[test]
@@ -193,10 +201,9 @@ fn an_overlap_retire_cascades_to_buckets_that_relied_on_the_row() {
     let early = minute_bucket("10:00:00", "10:00:10", "10:00:50", 10);
     let late = minute_bucket("10:06:00", "10:06:00", "10:06:30", 4);
     let rows = [row("10:00:03", "10:06:00", 100)];
-    assert_eq!(
-        resolve(&[early, late], &rows),
-        vec![STALE_OVERLAP, STALE_OVERLAP]
-    );
+    let coverage = resolve_bucket_coverage(&[early, late], &view_meta(), &rows).unwrap();
+    assert_eq!(coverage.verdicts, vec![STALE_OVERLAP, STALE_OVERLAP]);
+    assert_eq!(ranges(&coverage.doomed), ranges(&rows));
 }
 
 #[test]
@@ -220,39 +227,172 @@ fn buckets_with_independent_rows_do_not_cascade() {
         row("10:00:05", "10:00:30", 10),
         row("10:01:05", "10:01:30", 7),
     ];
+    let coverage = resolve_bucket_coverage(&[a, b], &view_meta(), &rows).unwrap();
     assert_eq!(
-        resolve(&[a, b], &rows),
+        coverage.verdicts,
         vec![Coverage::Covered, STALE_CONTAINMENT]
     );
+    // the covered bucket's row is not retired; the stale bucket's row is
+    assert_eq!(ranges(&coverage.doomed), ranges(&rows[1..]));
+}
+
+const WRITE_CONTAINMENT: BucketDecision = BucketDecision::Write {
+    retire_match: RetireMatch::Containment,
+};
+const WRITE_OVERLAP: BucketDecision = BucketDecision::Write {
+    retire_match: RetireMatch::Overlap,
+};
+
+fn decide(
+    bucket: &JitBucket,
+    refetched: &[PartitionFreshnessRow],
+    doomed: &[PartitionFreshnessRow],
+) -> BucketDecision {
+    decide_locked_bucket(bucket, &view_meta(), refetched, doomed).unwrap()
 }
 
 #[test]
-fn conflict_retry_drops_a_bucket_a_concurrent_writer_covers() {
+fn locked_decision_skips_a_bucket_a_concurrent_writer_covers() {
     let bucket = minute_bucket("10:05:00", "10:05:10", "10:05:50", 10);
     let refetched = [row("10:00:03", "10:20:00", 100)];
-    assert_eq!(
-        decide_conflict_retry(&bucket, &view_meta(), &refetched).unwrap(),
-        ConflictRetry::Drop
-    );
+    assert_eq!(decide(&bucket, &refetched, &[]), BucketDecision::Skip);
 }
 
 #[test]
-fn conflict_retry_rederives_the_retire_mode_from_the_refetched_rows() {
+fn locked_decision_rederives_the_retire_mode_from_the_refetched_rows() {
     let bucket = minute_bucket("10:05:00", "10:05:10", "10:05:50", 10);
     // a concurrent writer committed a straddling row that does not cover the bucket
     let straddler = [row("10:04:00", "10:05:30", 100)];
-    assert_eq!(
-        decide_conflict_retry(&bucket, &view_meta(), &straddler).unwrap(),
-        ConflictRetry::Retry {
-            retire_match: RetireMatch::Overlap
-        }
-    );
+    assert_eq!(decide(&bucket, &straddler, &[]), WRITE_OVERLAP);
     // only a short inner row: contained, so Containment suffices
     let short = [row("10:05:10", "10:05:20", 4)];
+    assert_eq!(decide(&bucket, &short, &[]), WRITE_CONTAINMENT);
+}
+
+#[test]
+fn locked_decision_skips_when_inner_rows_cover_the_requirement() {
+    let bucket = minute_bucket("10:00:00", "10:00:05", "10:00:30", 10);
+    let doomed = [row("10:00:03", "10:06:00", 100)];
+    let exact = [row("10:00:05", "10:00:30", 10)];
+    assert_eq!(decide(&bucket, &exact, &doomed), BucketDecision::Skip);
+    let surplus = [row("10:00:05", "10:00:30", 12)];
+    assert_eq!(decide(&bucket, &surplus, &doomed), BucketDecision::Skip);
+    // rows cut differently from this run's specs still add up
+    let recut = [
+        row("10:00:05", "10:00:12", 4),
+        row("10:00:15", "10:00:30", 6),
+    ];
+    assert_eq!(decide(&bucket, &recut, &doomed), BucketDecision::Skip);
+}
+
+#[test]
+fn locked_decision_writes_when_inner_rows_fall_short() {
+    let bucket = minute_bucket("10:00:00", "10:00:05", "10:00:30", 10);
+    let short = [row("10:00:05", "10:00:30", 9)];
+    assert_eq!(decide(&bucket, &short, &short), WRITE_CONTAINMENT);
+    assert_eq!(decide(&bucket, &[], &[]), WRITE_CONTAINMENT);
+}
+
+#[test]
+fn locked_decision_writes_when_inner_rows_have_an_old_schema() {
+    let bucket = minute_bucket("10:00:00", "10:00:05", "10:00:30", 10);
+    let old = [row_with_schema("10:00:05", "10:00:30", 10, vec![9])];
+    assert_eq!(decide(&bucket, &old, &[]), WRITE_CONTAINMENT);
+}
+
+#[test]
+fn locked_decision_writes_over_a_doomed_covering_straddler() {
+    let bucket = minute_bucket("10:05:00", "10:05:10", "10:05:50", 10);
+    let straddler = [row("10:00:03", "10:20:00", 100)];
+    assert_eq!(decide(&bucket, &straddler, &straddler), WRITE_OVERLAP);
+}
+
+#[test]
+fn locked_decision_keeps_a_covering_straddler_that_is_not_doomed() {
+    let bucket = minute_bucket("10:05:00", "10:05:10", "10:05:50", 10);
+    let straddler = [row("10:00:03", "10:20:00", 100)];
+    let unrelated = [row("10:30:00", "10:40:00", 5)];
     assert_eq!(
-        decide_conflict_retry(&bucket, &view_meta(), &short).unwrap(),
-        ConflictRetry::Retry {
-            retire_match: RetireMatch::Containment
-        }
+        decide(&bucket, &straddler, &unrelated),
+        BucketDecision::Skip
     );
+}
+
+#[test]
+fn locked_decision_does_not_mistake_a_rewritten_row_for_the_doomed_one() {
+    let bucket = minute_bucket("10:05:00", "10:05:10", "10:05:50", 10);
+    let doomed = [row("10:00:03", "10:20:00", 100)];
+    let mut rewritten = row("10:00:03", "10:20:00", 100);
+    rewritten.updated += TimeDelta::seconds(5);
+    assert_eq!(decide(&bucket, &[rewritten], &doomed), BucketDecision::Skip);
+}
+
+#[test]
+fn locked_decision_overlaps_a_straddler_beside_inner_rows() {
+    let bucket = minute_bucket("10:05:00", "10:05:10", "10:05:50", 10);
+    let rows = [
+        row("10:04:00", "10:05:03", 100),
+        row("10:05:10", "10:05:50", 10),
+    ];
+    assert_eq!(decide(&bucket, &rows, &[]), WRITE_OVERLAP);
+}
+
+/// A minimal `sqlx::error::DatabaseError` carrying a chosen SQLSTATE -- `PgDatabaseError` has no
+/// public constructor, so this stands in for one.
+#[derive(Debug)]
+struct FakeDatabaseError {
+    code: &'static str,
+}
+
+impl std::fmt::Display for FakeDatabaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fake database error (code={})", self.code)
+    }
+}
+
+impl std::error::Error for FakeDatabaseError {}
+
+impl sqlx::error::DatabaseError for FakeDatabaseError {
+    fn message(&self) -> &str {
+        "fake database error"
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed(self.code))
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+
+fn fake_db_error(code: &'static str) -> sqlx::Error {
+    sqlx::Error::Database(Box::new(FakeDatabaseError { code }))
+}
+
+#[test]
+fn is_deadlock_matches_sqlstate_40p01_through_anyhow_context_layers() {
+    assert!(is_deadlock(&anyhow::Error::from(fake_db_error("40P01"))));
+    let wrapped = anyhow::Error::from(fake_db_error("40P01"))
+        .context("insert_partition")
+        .context("writing bucket");
+    assert!(is_deadlock(&wrapped));
+}
+
+#[test]
+fn is_deadlock_is_false_for_another_code_or_a_non_database_error() {
+    assert!(!is_deadlock(&anyhow::Error::from(fake_db_error("23P01"))));
+    assert!(!is_deadlock(&anyhow::anyhow!("plain error")));
 }

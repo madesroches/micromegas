@@ -32,7 +32,8 @@ use super::{
     view::{PartitionSpec, View, ViewMetadata},
     write_partition::{
         LockPurpose, PartitionOverlapConflict, RetireMatch, acquire_refresh_lock, delete_orphans,
-        insert_partition, insert_partitions_replacing, partition_lock_key,
+        delete_orphans_pooled, insert_partition, insert_partitions_replacing,
+        log_and_warm_committed, partition_lock_key,
     },
 };
 use crate::{response_writer::ResponseWriter, time::TimeRange};
@@ -480,7 +481,7 @@ async fn snapshot_sources(
     }
 }
 
-fn is_overlap_conflict(err: &anyhow::Error) -> bool {
+pub(crate) fn is_overlap_conflict(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<PartitionOverlapConflict>().is_some())
 }
@@ -623,7 +624,7 @@ async fn write_unit_locked(
 ) -> Result<LockedOutcome> {
     let lake = lakehouse.lake();
     let key = partition_lock_key(
-        LockPurpose::OnDemandRefresh,
+        LockPurpose::Refresh,
         &view_meta.view_set_name,
         &view_meta.view_instance_id,
         unit.range.begin,
@@ -718,29 +719,10 @@ async fn write_unit_locked(
         if let Err(e) = lock.commit().await {
             // The commit may still have been applied server-side: delete only files no row
             // references.
-            match lake.db_pool.acquire().await {
-                Ok(mut conn) => {
-                    delete_orphans(&mut conn, &lake.blob_storage, &task_written).await;
-                }
-                Err(acquire_err) => {
-                    warn!("no connection to clean up uncommitted partition files: {acquire_err}");
-                }
-            }
+            delete_orphans_pooled(lake, &task_written).await;
             return Err(e);
         }
-        for partition in &task_written {
-            info!(
-                "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
-                &partition.view_metadata.view_set_name,
-                &partition.view_metadata.view_instance_id,
-                partition.begin_insert_time(),
-                partition.end_insert_time(),
-                partition.file_path
-            );
-            if let Some(file_path) = &partition.file_path {
-                lake.warm_object(file_path, partition.file_size);
-            }
-        }
+        log_and_warm_committed(lake, &task_written);
         record_outcome("written");
         Ok(true)
     })
