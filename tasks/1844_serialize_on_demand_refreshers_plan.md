@@ -151,10 +151,15 @@ the main loop and by `resolve_conflict`'s `Stale` branch:
      `fresh_after`) says `Covered`.
    - `Write`: anything else.
 4. `Write` → `write_stale_unit`, which takes the lock's connection and registers on it. Its
-   `WriteWhole` branch calls `whole.write_file` then `insert_partition`, as its `Replace` branch
-   already does with `insert_partitions_replacing`, so the spawned writer never needs the
-   connection. `lock.commit()` right after the insert makes the new partitions visible and
-   releases both advisory locks.
+   `WriteWhole` branch calls `whole.write_file` then
+   `insert_partition(lock.conn(), &partition, RetireMatch::Containment, &[], logger)`, the
+   arguments `SqlPartitionSpec::write` passes today, as its `Replace` branch already does with
+   `insert_partitions_replacing`, so the spawned writer never needs the connection.
+   `lock.commit()` right after the insert makes the new partitions visible and releases both
+   advisory locks. After the commit succeeds, `write_unit_locked` calls `lake.warm_object` for the
+   `WriteWhole` file and for the `Replace` leaves (the `Replace` branch's warm loop moves there),
+   which replaces the warm step `write_partition_from_rows` did for `WriteWhole`, and logs its own
+   commit line.
 5. Outcomes: `Written`, `ConcurrentlyCovered` (recorded as `on_demand_jit{outcome="concurrent_covered"}`),
    `Grown`, or `Conflict` (a `PartitionOverlapConflict` from the insert). For `Grown` and
    `Conflict`, the lock is released before returning.
@@ -175,15 +180,23 @@ common path needs no second acquire from a pool the holders fill:
 - The savepoint is what keeps the lock's transaction usable after a `PartitionOverlapConflict`:
   only the savepoint rolls back, so the orphan cleanup and the release run on the holder's own
   connection.
+- On the lock's connection, the insert's `commit()` only releases the savepoint. The comment above
+  it in `insert_partition_transaction` ("also releases the advisory lock") and the
+  `[PARTITION_WRITE_COMMIT] … - lock released` log in both insert functions drop the lock claim.
 - `write_partition_from_rows`, used by the daemon, merges, promotion and the other JIT writers,
   acquires a pooled connection and passes it to `insert_partition`, so their behavior is
   unchanged. `PartitionSpec::write` keeps its signature.
 - `fetch_freshness_candidates` and `settle_units` take `&mut PgConnection`. Callers without a lock
-  pass a pooled connection.
+  pass a pooled connection acquired for that call only, as a statement temporary
+  (`settle_units(&mut *pool.acquire().await?, …)`), never bound to a `let` that outlives it.
+  Otherwise `update_on_demand_view` and `resolve_conflict` would keep it checked out across
+  probing, the extract and the lock wait (each waiter pinning a connection, each holder using
+  two), and `write_spec_with_conflict_retry` and `update_insert_time_jit_view` across their writes.
 - `release_empty_file`'s `add_file_for_cleanup` stays on `lake.db_pool`: the `temporary_files` row
   must survive a rollback of the lock's transaction, or the empty file would be orphaned. It is a
   rare second acquire (an empty file with bytes > 0). An extract query that calls a DB-backed UDTF
-  (`list_partitions`, `list_audience_grants`) also uses `lake.db_pool` during the extract. Either
+  (`list_partitions`, `list_audience_grants`) or reads a per-process `view_instance(...)`, whose
+  refresh looks up the process and its partitions, also uses `lake.db_pool` during the extract. Either
   can wait up to `acquire_timeout` when holders fill the pool; built-in `blocks` and plain SQL
   extracts need no pooled connection under the lock. After a failed `lock.commit()`,
   `write_unit_locked` runs `delete_if_orphan` on a connection acquired from the pool, since the
@@ -229,7 +242,7 @@ observed peak of 7 concurrent per-process queries per replica.
    `write_partition_from_rows` and the tests pass a pooled connection.
 2. `jit_partitions.rs`: add `updated` to `PartitionFreshnessRow` and its query, then fix every
    construction site. `fetch_freshness_candidates` takes `&mut PgConnection`, and its three
-   callers in `jit_partitions.rs` pass a pooled one.
+   callers in `jit_partitions.rs` pass a pooled one as a statement temporary.
 3. `on_demand_jit.rs`: `FRESHNESS_WINDOW`, the `fresh_after` argument of `judge_unit`,
    `rewritten_since`, `decide_locked`, `write_unit_locked`. `settle_units` and `write_stale_unit`
    take `&mut PgConnection`, and `WriteWhole` switches to `write_file` + `insert_partition`. Rewire
