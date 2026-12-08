@@ -1507,8 +1507,8 @@ async fn abandon_bucket(lake: &DataLakeConnection, lock: RefreshLock, partitions
 /// Writes a stale bucket under its refresh lock, so one of several concurrent refreshers extracts
 /// the bucket and the others skip it once it commits. Under the lock it reads the bucket's rows
 /// again and decides; the files are written unregistered, then every spec is inserted and
-/// committed on the lock's connection in a task that outlives a cancelled query, so a bucket
-/// appears all at once and a written file is never left unreferenced.
+/// committed on the lock's connection, all in one task that outlives a cancelled query, so a
+/// bucket appears all at once and a written file is never left unreferenced.
 async fn write_bucket_locked(
     lakehouse: &LakehouseContext,
     view: &dyn View,
@@ -1562,26 +1562,19 @@ async fn write_bucket_locked(
     };
 
     let logger: Arc<dyn crate::response_writer::Logger> = Arc::new(ResponseWriter::new(None));
-    let mut written: Vec<Partition> = vec![];
+    let mut block_specs = Vec::with_capacity(bucket.specs.len());
     for spec in &bucket.specs {
-        let result = async {
-            make_block_spec(
-                view_meta,
-                view.get_file_schema(),
-                spec,
-                block_processors,
-                retire_match,
-                same_run_ranges,
-            )?
-            .write_file(lake.clone(), logger.clone())
-            .await
-            .with_context(|| "block_spec.write_file")
-        }
-        .await;
-        match result {
-            Ok(partition) => written.push(partition),
+        match make_block_spec(
+            view_meta,
+            view.get_file_schema(),
+            spec,
+            block_processors,
+            retire_match,
+            same_run_ranges,
+        ) {
+            Ok(block_spec) => block_specs.push(block_spec),
             Err(e) => {
-                abandon_bucket(lake, lock, &written).await;
+                lock.release().await;
                 return Err(e);
             }
         }
@@ -1592,6 +1585,20 @@ async fn write_bucket_locked(
     let outcome = spawn_with_context(async move {
         let lake = &task_lake;
         let mut ranges = task_ranges;
+        let mut written: Vec<Partition> = Vec::with_capacity(block_specs.len());
+        for block_spec in &block_specs {
+            match block_spec
+                .write_file(lake.clone(), logger.clone())
+                .await
+                .with_context(|| "block_spec.write_file")
+            {
+                Ok(partition) => written.push(partition),
+                Err(e) => {
+                    abandon_bucket(lake, lock, &written).await;
+                    return Err(e);
+                }
+            }
+        }
         for partition in &written {
             let inserted = insert_partition(
                 lake,
@@ -1664,7 +1671,6 @@ async fn write_bucket_with_retry(
 ) -> Result<()> {
     const MAX_CONFLICT_RETRIES: usize = 2;
     for attempt in 0..=MAX_CONFLICT_RETRIES {
-        let doomed = if attempt == 0 { doomed } else { &[] };
         match write_bucket_locked(
             lakehouse,
             view,

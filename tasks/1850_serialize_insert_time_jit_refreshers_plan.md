@@ -109,9 +109,10 @@ pub fn decide_locked_bucket(bucket: &JitBucket, view_meta: &ViewMetadata,
     bucket it spans.
   - Rows inside a bucket are never doomed by another bucket's write: other buckets' spec hulls are
     disjoint from it, so neither `Containment` nor `Overlap` retires reach them.
-- The after-conflict call passes `&[]` as `doomed`, which makes it today's
-  `decide_conflict_retry` (`judge_bucket(…, refetched, refetched)`), so the conflict path's
-  behavior is unchanged.
+- The after-conflict call passes the run's `doomed` again: a deadlock victim rolled back, so the
+  straddler its sibling's `Overlap` write would retire still stands, and judging the bucket
+  without `doomed` would skip it as covered. Matching on `(begin, end, updated)` keeps a row
+  rewritten by another refresher from being taken for a doomed one.
 
 `doomed` comes from `resolve_bucket_coverage`, which already computes it in its cascade loop: it
 returns `BucketCoverage { verdicts: Vec<Coverage>, doomed: Vec<PartitionFreshnessRow> }`, `doomed`
@@ -135,11 +136,12 @@ block_processors, doomed) -> Result<BucketOutcome>` in `jit_partitions.rs`, mode
    conflict path refetches today.
 3. `decide_locked_bucket(...)`. `Skip` → `lock.release()`, return `Skipped`; the caller counts
    `concurrent_covered` (first call) or `conflict_dropped` (after-conflict call).
-4. `Write { retire_match }`: for each spec, in ascending order, `make_block_spec(view_meta, schema,
-   spec, block_processors, retire_match, same_run_ranges)?.write_file`.
-   On a failure, `delete_orphans(lock.conn(), …)` the files already written (they are
-   unregistered), release, and return the error.
-5. In a `spawn_with_context` task that owns the lock: for each partition, in order,
+4. `Write { retire_match }`: for each spec, in ascending order, build
+   `make_block_spec(view_meta, schema, spec, block_processors, retire_match, same_run_ranges)?`;
+   on a failure, release and return the error.
+5. In a `spawn_with_context` task that owns the lock: `write_file` each block spec, in order (on
+   a failure, `delete_orphans` the files already written, release, and return the error, so a
+   cancelled query cannot drop files halfway); then for each partition, in order,
    `insert_partition(lake, lock.conn(), partition, retire_match, same_run_ranges ++ earlier
    specs of this bucket, logger)`. Each insert runs in a savepoint and takes its own `Insert` key
    on the lock's session.
@@ -159,7 +161,7 @@ The whole bucket commits at once, so readers see either its old rows or all of i
 Today each spec commits separately.
 
 Main loop in `update_insert_time_jit_view`: for a stale bucket, call `write_bucket_locked(…,
-&coverage.doomed)`; on `Conflict`, call it again with `&[]` as `doomed`, at most twice; a
+&coverage.doomed)`; on `Conflict`, call it again with the same `doomed`, at most twice; a
 third `Conflict` is an error. A deadlock victim re-reads before the winner commits, so its first
 after-conflict call can write again and hit `23P01` once the winner commits; the second
 after-conflict call then sees committed state. The re-judge under the lock subsumes the unlocked refetch the conflict
