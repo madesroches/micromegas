@@ -536,6 +536,31 @@ pub(crate) async fn delete_orphans(
     }
 }
 
+/// `delete_orphans` on a pooled connection, for callers that hold none.
+pub(crate) async fn delete_orphans_pooled(lake: &DataLakeConnection, partitions: &[Partition]) {
+    match lake.db_pool.acquire().await {
+        Ok(mut conn) => delete_orphans(&mut conn, &lake.blob_storage, partitions).await,
+        Err(e) => warn!("no connection to clean up uncommitted partition files: {e}"),
+    }
+}
+
+/// Logs each committed partition and warms its file in the cache.
+pub(crate) fn log_and_warm_committed(lake: &DataLakeConnection, partitions: &[Partition]) {
+    for partition in partitions {
+        info!(
+            "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
+            &partition.view_metadata.view_set_name,
+            &partition.view_metadata.view_instance_id,
+            partition.begin_insert_time(),
+            partition.end_insert_time(),
+            partition.file_path
+        );
+        if let Some(file_path) = &partition.file_path {
+            lake.warm_object(file_path, partition.file_size);
+        }
+    }
+}
+
 /// Deletes `file_path` from object storage unless a partition row references it.
 ///
 /// A failed commit may still have been applied server-side, so the returned error alone can't

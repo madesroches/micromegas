@@ -41,8 +41,8 @@ use super::{
     process_blocks_view::ProcessBlocksView,
     view::{PartitionSpec, View, ViewMetadata},
     write_partition::{
-        LockPurpose, RefreshLock, RetireMatch, acquire_refresh_lock, delete_orphans,
-        insert_partition, partition_lock_key,
+        LockPurpose, RefreshLock, RetireMatch, acquire_refresh_lock, delete_orphans_pooled,
+        insert_partition, log_and_warm_committed, partition_lock_key,
     },
 };
 use crate::{
@@ -1498,10 +1498,7 @@ fn record_outcome(outcome: &'static str) {
 /// Rolls back a bucket's uncommitted inserts and deletes its files, which no row references.
 async fn abandon_bucket(lake: &DataLakeConnection, lock: RefreshLock, partitions: &[Partition]) {
     lock.release().await;
-    match lake.db_pool.acquire().await {
-        Ok(mut conn) => delete_orphans(&mut conn, &lake.blob_storage, partitions).await,
-        Err(e) => warn!("no connection to clean up uncommitted partition files: {e:?}"),
-    }
+    delete_orphans_pooled(lake, partitions).await;
 }
 
 /// Writes a stale bucket under its refresh lock, so one of several concurrent refreshers extracts
@@ -1635,27 +1632,10 @@ async fn write_bucket_locked(
         if let Err(e) = lock.commit().await {
             // The commit may still have been applied server-side: delete only files no row
             // references.
-            match lake.db_pool.acquire().await {
-                Ok(mut conn) => delete_orphans(&mut conn, &lake.blob_storage, &written).await,
-                Err(acquire_err) => {
-                    warn!("no connection to clean up uncommitted partition files: {acquire_err}");
-                }
-            }
+            delete_orphans_pooled(lake, &written).await;
             return Err(e);
         }
-        for partition in &written {
-            info!(
-                "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
-                &partition.view_metadata.view_set_name,
-                &partition.view_metadata.view_instance_id,
-                partition.begin_insert_time(),
-                partition.end_insert_time(),
-                partition.file_path
-            );
-            if let Some(file_path) = &partition.file_path {
-                lake.warm_object(file_path, partition.file_size);
-            }
-        }
+        log_and_warm_committed(lake, &written);
         record_outcome("written");
         Ok(BucketOutcome::Written)
     })
