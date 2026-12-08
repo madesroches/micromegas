@@ -105,7 +105,7 @@ pub fn decide_locked_bucket(bucket: &JitBucket, view_meta: &ViewMetadata,
   bucket. Factor that branch into `fn covered_inside(facts, view_meta, inner) -> Result<bool>`,
   used by both. Coverage by a single straddling row (branch b) leads to `Write`: the run-start
   verdict already rejected the bucket, and the only way that row passes now while the bucket
-  was stale is the cascade, where a later bucket of this same run is about to retire the row.
+  was stale is the cascade, where a later bucket of this same run is about to retire the row, leaving the bucket with no row at all.
   Rows inside a bucket are immune to the cascade: other buckets' spec hulls are disjoint from
   it, so neither `Containment` nor `Overlap` retires reach them.
 
@@ -154,15 +154,6 @@ row indices.
 New counter `imetric!("insert_time_jit", "count", outcome = …)` with `written`,
 `concurrent_covered`, `conflict_dropped`, mirroring `on_demand_jit`.
 
-### 5. Open edge: no freshness window
-
-#1844 needed a 1 s window because the `blocks/<pid>` probe counts global `blocks` partitions, which
-move under every process's ingestion. Here `required` is the object count of this process's own
-blocks for this stream tag, so other processes' ingestion never moves it. It moves only when this
-process sends a new block into the open minute, and then writing is what fetches that data.
-Concurrent refreshers also plan from the same `blocks/<pid>` partitions, kept stable by #1844's
-window. No window is added.
-
 ## Implementation Steps
 
 1. `write_partition.rs`: rename `LockPurpose::OnDemandRefresh` to `Refresh` and update its doc;
@@ -172,10 +163,11 @@ window. No window is added.
    `decide_locked_bucket` replacing `decide_conflict_retry` and `ConflictRetry`;
    `make_block_spec` replacing `write_partition_from_blocks`; `write_bucket_locked`; rewire the
    main loop and remove `write_spec_with_conflict_retry`; the `insert_time_jit` counter.
-4. Comments that name `write_spec_with_conflict_retry` (`write_partition.rs:646`,
-   `partition_source_data.rs:40`): point them at `write_bucket_locked` / `make_block_spec`.
+4. Comments: point the `write_spec_with_conflict_retry` mention at `write_partition.rs:646` to
+   `write_bucket_locked`; drop the `write_partition_from_blocks` mention at
+   `partition_source_data.rs:40`.
 5. Port `analytics/tests/jit_bucket_coverage_tests.rs`'s `decide_conflict_retry` tests and add
-   the new ones (Testing Strategy).
+   the new ones (Testing Strategy); update its module doc, which names `decide_conflict_retry`.
 6. Docs and `CHANGELOG.md`.
 
 ## Files to Modify
@@ -207,13 +199,10 @@ window. No window is added.
   a cold range. It changes the loop's order and is more than the issue asks; waiters trailing the
   holder bucket by bucket is what #1844 ships too. Revisit if waiter latency on cold ranges shows
   up.
-- **Inside-only skip on the first pass vs. the full `judge_bucket`.** The full rule would skip a
-  bucket stale only by cascade, then a later bucket's `Overlap` retire would leave it with no row
-  at all.
 
 ## Decisions
 
-- No open-edge freshness window (Design §5): the bucket's required count is per process.
+- No open-edge freshness window: the bucket's required count is per process, so other processes' ingestion never moves it.
 - Keep today's full `judge_bucket` on the after-conflict pass, so conflict handling for partial
   overlaps (another rung, another `now`) is unchanged, as the issue asks.
 - Reuse one `LockPurpose::Refresh` for on-demand units and InsertTime buckets rather than a third
@@ -281,4 +270,11 @@ repo rule keeps them out of automated tests.
 
 ## Open Questions
 
-None.
+- Should the First pass let `Skip` through branch (b) when the covering straddler is not a run-start
+  row? Today a single straddling row covering the bucket leads to `Write { Overlap }` on the First
+  pass, and that retire can delete a coarse row that a concurrent coarser-rung refresher or a
+  promotion just committed, costing the run's other fine buckets their coverage (today's code drops
+  the write in this case). The fix would give `decide_locked_bucket` the run-start candidates, allow
+  the branch (b) skip only when the straddler is not one of them, and reword the §3 rationale
+  ("the only way that row passes now is the cascade" is false for cross-rung refreshers and
+  promotion) and the inside-only Trade-offs reasoning.
