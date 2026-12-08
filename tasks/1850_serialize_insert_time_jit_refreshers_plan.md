@@ -145,9 +145,11 @@ block_processors, doomed) -> Result<BucketOutcome>` in `jit_partitions.rs`, mode
    `insert_partition(lake, lock.conn(), partition, retire_match, same_run_ranges ++ earlier
    specs of this bucket, logger)`. Each insert runs in a savepoint and takes its own `Insert` key
    on the lock's session.
-   - A `PartitionOverlapConflict` → `lock.release()` (rolls back the earlier inserts of the
-     bucket too), `delete_orphans` on a pooled connection for every file of the bucket, return
-     `Conflict`.
+   - A `PartitionOverlapConflict`, or a deadlock (`is_deadlock`: a sqlx `DatabaseError` with
+     SQLSTATE `40P01` anywhere in the error chain, raised by the `Insert` key, the retire or the
+     insert) → `lock.release()` (rolls back the earlier inserts of the bucket too),
+     `delete_orphans` on a pooled connection for every file of the bucket, return `Conflict`.
+     A deadlock also counts `deadlock`.
    - Any other insert error → the same cleanup, return the error.
    - `lock.commit()`; on failure, `delete_orphans` on a pooled connection, as
      `write_unit_locked` does. On success, `warm_object` each file, log
@@ -157,15 +159,17 @@ The whole bucket commits at once, so readers see either its old rows or all of i
 Today each spec commits separately.
 
 Main loop in `update_insert_time_jit_view`: for a stale bucket, call `write_bucket_locked(…,
-&coverage.doomed)`; on `Conflict`, call it once more with `&[]` as `doomed`; a second
-`Conflict` is an error. The re-judge under the lock subsumes the unlocked refetch the conflict
+&coverage.doomed)`; on `Conflict`, call it again with `&[]` as `doomed`, at most twice; a
+third `Conflict` is an error. A deadlock victim re-reads before the winner commits, so its first
+after-conflict call can write again and hit `23P01` once the winner commits; the second
+after-conflict call then sees committed state. The re-judge under the lock subsumes the unlocked refetch the conflict
 path makes today. `same_run_ranges` is extended with the bucket's spec hulls as today, whatever
 the outcome. `write_spec_with_conflict_retry` is removed. Verdicts are left as they were, so a
 skipped bucket stays `Stale` for `promotion_candidates` and promotion never reuses its run-start
 row indices.
 
 New counter `imetric!("insert_time_jit", "count", outcome = …)` with `written`,
-`concurrent_covered`, `conflict_dropped`, mirroring `on_demand_jit`.
+`concurrent_covered`, `conflict_dropped`, `deadlock`, mirroring `on_demand_jit`.
 
 ## Implementation Steps
 
@@ -174,7 +178,7 @@ New counter `imetric!("insert_time_jit", "count", outcome = …)` with `written`
 2. `block_partition_spec.rs`: factor `stream_blocks`, implement `write_file`.
 3. `jit_partitions.rs`: `resolve_bucket_coverage` returns `BucketCoverage` (verdicts + doomed
    rows); `BucketDecision`, `decide_locked_bucket` replacing `decide_conflict_retry` and `ConflictRetry`;
-   `make_block_spec` replacing `write_partition_from_blocks`; `write_bucket_locked`; rewire the
+   `make_block_spec` replacing `write_partition_from_blocks`; `is_deadlock`; `write_bucket_locked`; rewire the
    main loop and remove `write_spec_with_conflict_retry`; the `insert_time_jit` counter.
 4. Comments: point the `write_spec_with_conflict_retry` mention at `write_partition.rs:646` to
    `write_bucket_locked`; drop the `write_partition_from_blocks` mention at
@@ -216,9 +220,11 @@ New counter `imetric!("insert_time_jit", "count", outcome = …)` with `written`
 - Waiters process buckets in order behind the holder, as #1844 does; skipping ahead on a busy lock is out of scope.
 - Reuse one `LockPurpose::Refresh` for on-demand units and InsertTime buckets rather than a third
   variant; the view in the key already separates them.
-- Insert keys of a multi-spec bucket are held until the outer commit, taken in ascending range
-  order; writers that take no refresh lock only take one insert key per transaction, so no wait
-  cycle forms.
+- Insert keys of a multi-spec bucket are held until the outer commit. Refreshers at different
+  rungs can then deadlock through `Insert` keys, row locks on a retired straddler, or the
+  exclusion constraint; Postgres aborts one side with `40P01`, which is handled like `Conflict`
+  (the after-conflict call re-reads state). No up-front ordered key acquisition: it would remove
+  only the cycles that run through `Insert` keys.
 - No cross-rung locking (e.g. shared locks on ancestor buckets): it adds lock-ordering analysis
   and still leaves promotion out; cross-rung duplicate extracts stay wasted work, reconciled at
   insert time as today. A covering straddler is skipped unless this run doomed it (§3).
@@ -258,6 +264,9 @@ No-DB unit tests under `rust/analytics/tests/`:
   - `resolve_bucket_coverage`: the existing cascade test also checks that the retired straddler is
     in `doomed`; `buckets_with_independent_rows_do_not_cascade` checks that a covered bucket's
     rows are not.
+- `jit_bucket_coverage_tests.rs`, `is_deadlock`: with a stub `sqlx::error::DatabaseError`, an
+  error with code `40P01` (directly and wrapped in `anyhow` context) → true; `23P01` and a
+  non-database error → false.
 - `block_partition_spec_tests.rs` (new), with the offline context of
   `sql_partition_spec_sort_order_tests.rs` (lazy pool, `InMemory` store) and a stub
   `BlockProcessor`: `write_file` returns an unregistered `Partition` whose insert range and
@@ -291,12 +300,4 @@ repo rule keeps them out of automated tests.
 
 ## Open Questions
 
-- The no-deadlock argument for holding several `Insert` keys of a multi-spec bucket until the
-  outer commit misses waits on row locks and the exclusion constraint. Holder A writes a
-  multi-spec bucket with `Overlap`; its `spec_i` insert deletes straddler S uncommitted, then waits
-  on `spec_j`'s `Insert` key. Refresher B at another rung (different refresh key) may already hold
-  that key and block on A's uncommitted delete of S: a cycle, which Postgres aborts with 40P01,
-  not a `PartitionOverlapConflict`, so the query fails. Apply the proposed fix: either take all of
-  the bucket's `Insert` keys in ascending order before the first retire or insert, or treat a
-  40P01 error like `Conflict` and go to the after-conflict call; then correct the Decisions bullet
-  on `Insert` keys to match?
+None.
