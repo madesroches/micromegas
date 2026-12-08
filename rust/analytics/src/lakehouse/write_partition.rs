@@ -523,6 +523,19 @@ pub async fn acquire_refresh_lock(pool: &PgPool, key: i64) -> Result<RefreshLock
     }
 }
 
+/// Runs `delete_if_orphan` on every file of `partitions`, logging failures.
+pub(crate) async fn delete_orphans(
+    conn: &mut PgConnection,
+    blob_storage: &BlobStorage,
+    partitions: &[Partition],
+) {
+    for file_path in partitions.iter().filter_map(|p| p.file_path.as_ref()) {
+        if let Err(cleanup_err) = delete_if_orphan(conn, blob_storage, file_path).await {
+            warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
+        }
+    }
+}
+
 /// Deletes `file_path` from object storage unless a partition row references it.
 ///
 /// A failed commit may still have been applied server-side, so the returned error alone can't
@@ -724,7 +737,7 @@ async fn insert_partition_transaction(
         .with_context(|| "commit")?;
 
     info!(
-        "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?}",
+        "[PARTITION_WRITE_REGISTERED] view={}/{} time_range=[{}, {}] file_path={:?}",
         &partition.view_metadata.view_set_name,
         &partition.view_metadata.view_instance_id,
         partition.begin_insert_time(),
@@ -758,11 +771,7 @@ pub async fn insert_partitions_replacing(
     )
     .await;
     if result.is_err() {
-        for file_path in partitions.iter().filter_map(|p| p.file_path.as_ref()) {
-            if let Err(cleanup_err) = delete_if_orphan(conn, &lake.blob_storage, file_path).await {
-                warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
-            }
-        }
+        delete_orphans(conn, &lake.blob_storage, partitions).await;
     }
     result
 }
@@ -838,7 +847,7 @@ async fn insert_partitions_replacing_transaction(
 
     for partition in partitions {
         info!(
-            "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?}",
+            "[PARTITION_WRITE_REGISTERED] view={}/{} time_range=[{}, {}] file_path={:?}",
             &partition.view_metadata.view_set_name,
             &partition.view_metadata.view_instance_id,
             partition.begin_insert_time(),

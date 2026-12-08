@@ -1077,8 +1077,9 @@ pub async fn generate_process_jit_partitions(
 }
 
 /// One `lakehouse_partitions` candidate row, as fetched by `fetch_freshness_candidates`:
-/// `(begin_insert_time, end_insert_time, file_schema_hash, source_data_hash, file_size, updated)`. Fields
-/// are `pub` so `analytics/tests/` can build rows directly, without a live database.
+/// `(begin_insert_time, end_insert_time, file_schema_hash, source_data_hash, file_size,
+/// updated)`. Fields are `pub` so `analytics/tests/` can build rows directly, without a live
+/// database.
 #[derive(Debug, Clone)]
 pub struct PartitionFreshnessRow {
     pub begin_insert_time: DateTime<Utc>,

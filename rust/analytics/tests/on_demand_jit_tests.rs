@@ -304,7 +304,6 @@ fn source_partition(set: &str, r: TimeRange, file_size: i64, schema: &[u8]) -> P
 fn sized_row(r: TimeRange, count: i64, file_size: i64) -> PartitionFreshnessRow {
     PartitionFreshnessRow {
         file_size,
-        updated: DateTime::<Utc>::UNIX_EPOCH,
         ..row(r, count, &SCHEMA)
     }
 }

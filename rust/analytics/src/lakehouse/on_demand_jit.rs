@@ -31,7 +31,7 @@ use super::{
     partition_source_data::hash_to_object_count,
     view::{PartitionSpec, View, ViewMetadata},
     write_partition::{
-        LockPurpose, PartitionOverlapConflict, RetireMatch, acquire_refresh_lock, delete_if_orphan,
+        LockPurpose, PartitionOverlapConflict, RetireMatch, acquire_refresh_lock, delete_orphans,
         insert_partition, insert_partitions_replacing, partition_lock_key,
     },
 };
@@ -562,13 +562,7 @@ async fn write_stale_unit(
                     Err(e) => {
                         // Unregistered files are in no `temporary_files` row, nothing else will
                         // reclaim them.
-                        for file_path in written.iter().filter_map(|p| p.file_path.as_ref()) {
-                            if let Err(cleanup_err) =
-                                delete_if_orphan(&mut *conn, &lake.blob_storage, file_path).await
-                            {
-                                warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
-                            }
-                        }
+                        delete_orphans(&mut *conn, &lake.blob_storage, &written).await;
                         return Err(e).with_context(|| {
                             format!(
                                 "writing on-demand leaf [{}, {})",
@@ -726,13 +720,7 @@ async fn write_unit_locked(
             // references.
             match lake.db_pool.acquire().await {
                 Ok(mut conn) => {
-                    for file_path in task_written.iter().filter_map(|p| p.file_path.as_ref()) {
-                        if let Err(cleanup_err) =
-                            delete_if_orphan(&mut conn, &lake.blob_storage, file_path).await
-                        {
-                            warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
-                        }
-                    }
+                    delete_orphans(&mut conn, &lake.blob_storage, &task_written).await;
                 }
                 Err(acquire_err) => {
                     warn!("no connection to clean up uncommitted partition files: {acquire_err}");
@@ -740,6 +728,20 @@ async fn write_unit_locked(
             }
             return Err(e);
         }
+        for partition in &task_written {
+            info!(
+                "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
+                &partition.view_metadata.view_set_name,
+                &partition.view_metadata.view_instance_id,
+                partition.begin_insert_time(),
+                partition.end_insert_time(),
+                partition.file_path
+            );
+            if let Some(file_path) = &partition.file_path {
+                lake.warm_object(file_path, partition.file_size);
+            }
+        }
+        record_outcome("written");
         Ok(true)
     })
     .await
@@ -747,20 +749,6 @@ async fn write_unit_locked(
     if !registered {
         return Ok(LockedOutcome::Conflict);
     }
-    for partition in &written {
-        info!(
-            "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
-            &partition.view_metadata.view_set_name,
-            &partition.view_metadata.view_instance_id,
-            partition.begin_insert_time(),
-            partition.end_insert_time(),
-            partition.file_path
-        );
-        if let Some(file_path) = &partition.file_path {
-            lake.warm_object(file_path, partition.file_size);
-        }
-    }
-    record_outcome("written");
     Ok(LockedOutcome::Written)
 }
 
