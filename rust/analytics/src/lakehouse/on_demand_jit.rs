@@ -509,17 +509,16 @@ async fn probe_unit(
     Ok((spec, verdict))
 }
 
-/// Writes a stale unit as `plan` says, registering it on `conn` without committing: a whole
-/// write retires and inserts in one transaction, and a replacement writes every leaf's file
-/// unregistered, one at a time, then retires the unit's rows and inserts all the leaves together,
-/// so readers see either the old rows or the whole replacement. A leaf over the cap (only possible
-/// at the finest rung) is logged and counted as `over_cap`. Returns the registered partitions.
+/// Writes the files of a stale unit as `plan` says, one at a time and unregistered, so the caller
+/// can insert them together and readers see either the old rows or the whole replacement. A leaf
+/// over the cap (only possible at the finest rung) is logged and counted as `over_cap`. `conn` only
+/// serves the cleanup of earlier leaves' files when a later leaf fails. Returns the written
+/// partitions.
 #[allow(clippy::too_many_arguments)]
 async fn write_stale_unit(
     conn: &mut PgConnection,
     lakehouse: &Arc<LakehouseContext>,
     view: &Arc<dyn View>,
-    view_meta: &ViewMetadata,
     cache: &Arc<PartitionCache>,
     unit: &Unit,
     whole: &Arc<dyn PartitionSpec>,
@@ -543,20 +542,11 @@ async fn write_stale_unit(
     };
     match plan {
         StaleUnitPlan::WriteWhole => {
-            let partition = whole.write_file(lake.clone(), logger.clone()).await?;
-            insert_partition(
-                lake,
-                conn,
-                &partition,
-                RetireMatch::Containment,
-                &[],
-                logger,
-            )
-            .await?;
+            let partition = whole.write_file(lake.clone(), logger).await?;
             over_cap(unit.range);
             Ok(vec![partition])
         }
-        StaleUnitPlan::Replace { range, leaves } => {
+        StaleUnitPlan::Replace { leaves, .. } => {
             let mut written: Vec<Partition> = Vec::with_capacity(leaves.len());
             for leaf in leaves {
                 let result = async {
@@ -589,7 +579,6 @@ async fn write_stale_unit(
                     }
                 }
             }
-            insert_partitions_replacing(lake, conn, view_meta, *range, &written, logger).await?;
             for leaf in leaves {
                 over_cap(leaf.range);
             }
@@ -622,7 +611,8 @@ fn pseudo_bucket(unit: &Unit, rung: TimeDelta) -> PlannedBucket {
 /// Takes the unit's refresh lock before the extract, so one of several concurrent refreshers
 /// extracts the unit and the others skip it once it commits. Under the lock it re-reads the
 /// unit's rows and writes only when no concurrent writer already covered the unit. The re-read,
-/// the insert and the commit all run on the lock's connection.
+/// the insert and the commit all run on the lock's connection, in a task that outlives a cancelled
+/// query.
 #[allow(clippy::too_many_arguments)]
 async fn write_unit_locked(
     lakehouse: &Arc<LakehouseContext>,
@@ -679,11 +669,10 @@ async fn write_unit_locked(
         }
         LockedDecision::Write => {}
     }
-    let written = match write_stale_unit(
+    let written = write_stale_unit(
         lock.conn(),
         lakehouse,
         view,
-        view_meta,
         cache,
         unit,
         whole,
@@ -691,32 +680,72 @@ async fn write_unit_locked(
         bytes,
         cap,
     )
-    .await
-    {
-        Ok(written) => written,
-        Err(e) if is_overlap_conflict(&e) => {
-            lock.release().await;
-            return Ok(LockedOutcome::Conflict);
+    .await?;
+    // The files exist now: the insert and commit run in a task that owns the lock, so a cancelled
+    // query cannot roll the transaction back and leave them unreferenced.
+    let task_lake = lake.clone();
+    let task_meta = view_meta.clone();
+    let task_plan = plan.clone();
+    let task_written = written.clone();
+    let registered = spawn_with_context(async move {
+        let lake = &task_lake;
+        let logger: Arc<dyn crate::response_writer::Logger> = Arc::new(ResponseWriter::new(None));
+        let inserted = match &task_plan {
+            StaleUnitPlan::WriteWhole => {
+                insert_partition(
+                    lake,
+                    lock.conn(),
+                    &task_written[0],
+                    RetireMatch::Containment,
+                    &[],
+                    logger,
+                )
+                .await
+            }
+            StaleUnitPlan::Replace { range, .. } => {
+                insert_partitions_replacing(
+                    lake,
+                    lock.conn(),
+                    &task_meta,
+                    *range,
+                    &task_written,
+                    logger,
+                )
+                .await
+            }
+        };
+        if let Err(e) = inserted {
+            if is_overlap_conflict(&e) {
+                lock.release().await;
+                return Ok(false);
+            }
+            return Err(e);
         }
-        Err(e) => return Err(e),
-    };
-    if let Err(e) = lock.commit().await {
-        // The commit may still have been applied server-side: delete only files no row references.
-        match lake.db_pool.acquire().await {
-            Ok(mut conn) => {
-                for file_path in written.iter().filter_map(|p| p.file_path.as_ref()) {
-                    if let Err(cleanup_err) =
-                        delete_if_orphan(&mut conn, &lake.blob_storage, file_path).await
-                    {
-                        warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
+        if let Err(e) = lock.commit().await {
+            // The commit may still have been applied server-side: delete only files no row
+            // references.
+            match lake.db_pool.acquire().await {
+                Ok(mut conn) => {
+                    for file_path in task_written.iter().filter_map(|p| p.file_path.as_ref()) {
+                        if let Err(cleanup_err) =
+                            delete_if_orphan(&mut conn, &lake.blob_storage, file_path).await
+                        {
+                            warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
+                        }
                     }
                 }
+                Err(acquire_err) => {
+                    warn!("no connection to clean up uncommitted partition files: {acquire_err}");
+                }
             }
-            Err(acquire_err) => {
-                warn!("no connection to clean up uncommitted partition files: {acquire_err}");
-            }
+            return Err(e);
         }
-        return Err(e);
+        Ok(true)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("on-demand insert task failed: {e}"))??;
+    if !registered {
+        return Ok(LockedOutcome::Conflict);
     }
     for partition in &written {
         info!(
