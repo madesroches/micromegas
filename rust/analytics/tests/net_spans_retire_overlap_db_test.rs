@@ -41,6 +41,7 @@ async fn connect() -> Result<DataLakeConnection> {
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await
 }

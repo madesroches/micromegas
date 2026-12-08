@@ -268,6 +268,7 @@ async fn ownership_rewrite_enforces_audience_visibility() -> Result<()> {
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     let ingestion = WebIngestionService::new(lake.clone(), WriteAudience::new("public")?);

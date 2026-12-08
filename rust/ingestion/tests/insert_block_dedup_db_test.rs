@@ -66,6 +66,7 @@ async fn same_block_twice_yields_one_object_one_row_with_first_writes_bytes() ->
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     let ingestion = WebIngestionService::new(lake.clone(), WriteAudience::new("public")?);
@@ -129,6 +130,7 @@ async fn orphaned_object_is_healed_by_insert_block_typed() -> Result<()> {
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     let ingestion = WebIngestionService::new(lake.clone(), WriteAudience::new("public")?);
@@ -194,6 +196,7 @@ async fn row_without_object_gets_object_written_but_row_left_untouched() -> Resu
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     let ingestion = WebIngestionService::new(lake.clone(), WriteAudience::new("public")?);
@@ -272,6 +275,7 @@ async fn distinct_blocks_yield_distinct_objects_and_rows() -> Result<()> {
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     let ingestion = WebIngestionService::new(lake.clone(), WriteAudience::new("public")?);

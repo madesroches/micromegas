@@ -30,13 +30,22 @@ use super::{
     },
     partition_source_data::hash_to_object_count,
     view::{PartitionSpec, View, ViewMetadata},
-    write_partition::{PartitionOverlapConflict, delete_if_orphan, insert_partitions_replacing},
+    write_partition::{
+        LockPurpose, PartitionOverlapConflict, RetireMatch, acquire_refresh_lock, delete_if_orphan,
+        insert_partition, insert_partitions_replacing, partition_lock_key,
+    },
 };
 use crate::{response_writer::ResponseWriter, time::TimeRange};
 use anyhow::{Context, Result};
-use chrono::{DurationRound, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use micromegas_tracing::prelude::*;
+use sqlx::PgConnection;
 use std::sync::Arc;
+
+/// A unit written less than this long ago counts as fresh, whatever its source count says. Other
+/// processes' global `blocks` partitions land about every second, so without it the count of the
+/// open-edge unit moves even when this process added nothing, and every waiter would re-extract.
+const FRESHNESS_WINDOW: TimeDelta = TimeDelta::seconds(1);
 
 /// A planned bucket, grown until it contains every partition row it intersects, and coalesced
 /// with the units it came to overlap.
@@ -124,15 +133,32 @@ pub fn plan_units(planned: &[PlannedBucket], rows: &[PartitionFreshnessRow]) -> 
         .collect()
 }
 
+/// Whether `rows` (sorted here by begin) cover `range` without a gap: the first begins at
+/// `range.begin`, each begins where the previous one ends, and the last ends at `range.end`.
+fn tiles(range: TimeRange, rows: &[&PartitionFreshnessRow]) -> bool {
+    let mut sorted: Vec<&&PartitionFreshnessRow> = rows.iter().collect();
+    sorted.sort_by_key(|r| r.begin_insert_time);
+    let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else {
+        return false;
+    };
+    first.begin_insert_time == range.begin
+        && last.end_insert_time == range.end
+        && sorted
+            .windows(2)
+            .all(|pair| pair[0].end_insert_time == pair[1].begin_insert_time)
+}
+
 /// `Covered` when the unit has rows, every row was written with the view's current schema, and
-/// the rows' summed `source_data_hash` equals the count the probe returned. This is the
-/// maintenance daemon's freshness rule (equality, summed), so a definition gets the same verdicts
-/// under either writer.
+/// either the rows' summed `source_data_hash` equals the count the probe returned (the
+/// maintenance daemon's freshness rule, equality, summed), or the rows tile `unit.range` and were
+/// all written at or after `fresh_after`. Tiling keeps a few finer partitions written by a
+/// concurrent shorter query from passing for a fresh unit.
 pub fn judge_unit(
     unit: &Unit,
     rows: &[PartitionFreshnessRow],
     file_schema_hash: &[u8],
     probed_count: i64,
+    fresh_after: DateTime<Utc>,
 ) -> UnitVerdict {
     if unit.rows.is_empty() {
         return UnitVerdict::Stale;
@@ -149,9 +175,73 @@ pub fn judge_unit(
         }
     }
     if sum == probed_count {
+        return UnitVerdict::Covered;
+    }
+    let unit_rows: Vec<&PartitionFreshnessRow> = unit.rows.iter().map(|&i| &rows[i]).collect();
+    if unit_rows.iter().all(|r| r.updated >= fresh_after) && tiles(unit.range, &unit_rows) {
         UnitVerdict::Covered
     } else {
         UnitVerdict::Stale
+    }
+}
+
+/// Whether another writer rewrote the whole unit after `seen` (the unit's rows at probe time)
+/// was read: the unit's rows tile `unit.range`, all have the current schema, and none is in
+/// `seen`, compared by `(begin_insert_time, end_insert_time, updated)`. A rewrite retires every
+/// row inside the unit, so a row that is not in `seen` means a writer replaced them all.
+pub fn rewritten_since(
+    unit: &Unit,
+    rows: &[PartitionFreshnessRow],
+    seen: &[PartitionFreshnessRow],
+    file_schema_hash: &[u8],
+) -> bool {
+    let unit_rows: Vec<&PartitionFreshnessRow> = unit.rows.iter().map(|&i| &rows[i]).collect();
+    tiles(unit.range, &unit_rows)
+        && unit_rows.iter().all(|row| {
+            row.file_schema_hash == file_schema_hash
+                && !seen.iter().any(|s| {
+                    (s.begin_insert_time, s.end_insert_time, s.updated)
+                        == (row.begin_insert_time, row.end_insert_time, row.updated)
+                })
+        })
+}
+
+/// What a refresher does with a unit once it holds the unit's refresh lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockedDecision {
+    /// The re-settled unit is not exactly the locked range: a concurrent writer wrote a
+    /// differently-ranged, overlapping partition, so the lock key no longer matches.
+    Grown,
+    /// A concurrent writer already did the work.
+    Covered,
+    /// Extract and write the unit.
+    Write,
+}
+
+/// Decides under the lock, from the rows re-read after acquiring it (`grown_units`, `new_rows`).
+/// `seen_rows` are the unit's rows when the refresher probed it, `probed_count` its probe's count.
+pub fn decide_locked(
+    unit: &Unit,
+    grown_units: &[Unit],
+    new_rows: &[PartitionFreshnessRow],
+    seen_rows: &[PartitionFreshnessRow],
+    file_schema_hash: &[u8],
+    probed_count: i64,
+    fresh_after: DateTime<Utc>,
+) -> LockedDecision {
+    let [grown] = grown_units else {
+        return LockedDecision::Grown;
+    };
+    if grown.range != unit.range {
+        return LockedDecision::Grown;
+    }
+    if rewritten_since(grown, new_rows, seen_rows, file_schema_hash)
+        || judge_unit(grown, new_rows, file_schema_hash, probed_count, fresh_after)
+            == UnitVerdict::Covered
+    {
+        LockedDecision::Covered
+    } else {
+        LockedDecision::Write
     }
 }
 
@@ -323,14 +413,14 @@ fn contains(outer: TimeRange, inner: TimeRange) -> bool {
 /// rows written under the current one, because the no-overlap constraint is per schema hash, so
 /// growth can chain.
 async fn settle_units(
-    pool: &sqlx::PgPool,
+    conn: &mut PgConnection,
     view_meta: &ViewMetadata,
     planned: &[PlannedBucket],
     start: TimeRange,
 ) -> Result<(Vec<Unit>, Vec<PartitionFreshnessRow>)> {
     let mut fetch_range = start;
     loop {
-        let rows = fetch_freshness_candidates(pool, view_meta, fetch_range).await?;
+        let rows = fetch_freshness_candidates(&mut *conn, view_meta, fetch_range).await?;
         let units = plan_units(planned, &rows);
         let units_hull = units.iter().map(|u| u.range).reduce(hull);
         match units_hull {
@@ -409,22 +499,24 @@ async fn probe_unit(
     unit: &Unit,
     rows: &[PartitionFreshnessRow],
 ) -> Result<(Arc<dyn super::view::PartitionSpec>, UnitVerdict)> {
+    let fresh_after = Utc::now() - FRESHNESS_WINDOW;
     let spec = view
         .make_batch_partition_spec(lakehouse.clone(), cache.clone(), unit.range)
         .await
         .with_context(|| "make_batch_partition_spec")?;
     let probed = hash_to_object_count(&spec.get_source_data_hash())?;
-    let verdict = judge_unit(unit, rows, &view_meta.file_schema_hash, probed);
+    let verdict = judge_unit(unit, rows, &view_meta.file_schema_hash, probed, fresh_after);
     Ok((spec, verdict))
 }
 
-/// Writes a stale unit as `plan` says. A whole write retires and inserts in one transaction. A
-/// replacement writes every leaf's file unregistered, one at a time, then commits the retire of
-/// the unit's rows and all the leaves together, so readers see either the old rows or the whole
-/// replacement. A leaf over the cap (only possible at the finest rung) is logged and counted as
-/// `over_cap`, in addition to the `written` outcome.
+/// Writes a stale unit as `plan` says, registering it on `conn` without committing: a whole
+/// write retires and inserts in one transaction, and a replacement writes every leaf's file
+/// unregistered, one at a time, then retires the unit's rows and inserts all the leaves together,
+/// so readers see either the old rows or the whole replacement. A leaf over the cap (only possible
+/// at the finest rung) is logged and counted as `over_cap`. Returns the registered partitions.
 #[allow(clippy::too_many_arguments)]
 async fn write_stale_unit(
+    conn: &mut PgConnection,
     lakehouse: &Arc<LakehouseContext>,
     view: &Arc<dyn View>,
     view_meta: &ViewMetadata,
@@ -434,7 +526,7 @@ async fn write_stale_unit(
     plan: &StaleUnitPlan,
     bytes: BytesFn<'_>,
     cap: i64,
-) -> Result<()> {
+) -> Result<Vec<Partition>> {
     let lake = lakehouse.lake();
     let logger: Arc<dyn crate::response_writer::Logger> = Arc::new(ResponseWriter::new(None));
     let over_cap = |range: TimeRange| {
@@ -451,8 +543,18 @@ async fn write_stale_unit(
     };
     match plan {
         StaleUnitPlan::WriteWhole => {
-            whole.write(lake.clone(), logger).await?;
+            let partition = whole.write_file(lake.clone(), logger.clone()).await?;
+            insert_partition(
+                lake,
+                conn,
+                &partition,
+                RetireMatch::Containment,
+                &[],
+                logger,
+            )
+            .await?;
             over_cap(unit.range);
+            Ok(vec![partition])
         }
         StaleUnitPlan::Replace { range, leaves } => {
             let mut written: Vec<Partition> = Vec::with_capacity(leaves.len());
@@ -471,7 +573,9 @@ async fn write_stale_unit(
                         // Unregistered files are in no `temporary_files` row, nothing else will
                         // reclaim them.
                         for file_path in written.iter().filter_map(|p| p.file_path.as_ref()) {
-                            if let Err(cleanup_err) = delete_if_orphan(lake, file_path).await {
+                            if let Err(cleanup_err) =
+                                delete_if_orphan(&mut *conn, &lake.blob_storage, file_path).await
+                            {
                                 warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
                             }
                         }
@@ -485,25 +589,161 @@ async fn write_stale_unit(
                     }
                 }
             }
-            insert_partitions_replacing(lake, view_meta, *range, &written, logger).await?;
-            for partition in &written {
-                if let Some(file_path) = &partition.file_path {
-                    lake.warm_object(file_path, partition.file_size);
-                }
-            }
+            insert_partitions_replacing(lake, conn, view_meta, *range, &written, logger).await?;
             for leaf in leaves {
                 over_cap(leaf.range);
             }
+            Ok(written)
+        }
+    }
+}
+
+/// How a locked write attempt ended.
+enum LockedOutcome {
+    Written,
+    /// A concurrent writer finished the unit while this refresher waited for the lock.
+    ConcurrentlyCovered,
+    /// The unit now overlaps a differently-ranged partition: it needs `resolve_conflict`.
+    Grown,
+    /// The insert lost an overlap race: it needs `resolve_conflict`.
+    Conflict,
+}
+
+fn pseudo_bucket(unit: &Unit, rung: TimeDelta) -> PlannedBucket {
+    PlannedBucket {
+        range: unit.range,
+        rung: unit.planned_rung.unwrap_or(rung),
+        closed: unit.closed,
+        nb_blocks: 0,
+        nb_objects: 0,
+    }
+}
+
+/// Takes the unit's refresh lock before the extract, so one of several concurrent refreshers
+/// extracts the unit and the others skip it once it commits. Under the lock it re-reads the
+/// unit's rows and writes only when no concurrent writer already covered the unit. The re-read,
+/// the insert and the commit all run on the lock's connection.
+#[allow(clippy::too_many_arguments)]
+async fn write_unit_locked(
+    lakehouse: &Arc<LakehouseContext>,
+    view: &Arc<dyn View>,
+    view_meta: &ViewMetadata,
+    cache: &Arc<PartitionCache>,
+    unit: &Unit,
+    rung: TimeDelta,
+    seen_rows: &[PartitionFreshnessRow],
+    whole: &Arc<dyn PartitionSpec>,
+    plan: &StaleUnitPlan,
+    bytes: BytesFn<'_>,
+    cap: i64,
+) -> Result<LockedOutcome> {
+    let lake = lakehouse.lake();
+    let key = partition_lock_key(
+        LockPurpose::OnDemandRefresh,
+        &view_meta.view_set_name,
+        &view_meta.view_instance_id,
+        unit.range.begin,
+        unit.range.end,
+    );
+    let mut lock = acquire_refresh_lock(&lake.db_pool, key).await?;
+    let (grown_units, new_rows) = settle_units(
+        lock.conn(),
+        view_meta,
+        &[pseudo_bucket(unit, rung)],
+        unit.range,
+    )
+    .await?;
+    let decision = decide_locked(
+        unit,
+        &grown_units,
+        &new_rows,
+        seen_rows,
+        &view_meta.file_schema_hash,
+        hash_to_object_count(&whole.get_source_data_hash())?,
+        Utc::now() - FRESHNESS_WINDOW,
+    );
+    match decision {
+        LockedDecision::Grown => {
+            lock.release().await;
+            return Ok(LockedOutcome::Grown);
+        }
+        LockedDecision::Covered => {
+            lock.release().await;
+            info!(
+                "on-demand unit [{}, {}) was written by a concurrent refresher: skipping",
+                unit.range.begin.to_rfc3339(),
+                unit.range.end.to_rfc3339()
+            );
+            record_outcome("concurrent_covered");
+            return Ok(LockedOutcome::ConcurrentlyCovered);
+        }
+        LockedDecision::Write => {}
+    }
+    let written = match write_stale_unit(
+        lock.conn(),
+        lakehouse,
+        view,
+        view_meta,
+        cache,
+        unit,
+        whole,
+        plan,
+        bytes,
+        cap,
+    )
+    .await
+    {
+        Ok(written) => written,
+        Err(e) if is_overlap_conflict(&e) => {
+            lock.release().await;
+            return Ok(LockedOutcome::Conflict);
+        }
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = lock.commit().await {
+        // The commit may still have been applied server-side: delete only files no row references.
+        match lake.db_pool.acquire().await {
+            Ok(mut conn) => {
+                for file_path in written.iter().filter_map(|p| p.file_path.as_ref()) {
+                    if let Err(cleanup_err) =
+                        delete_if_orphan(&mut conn, &lake.blob_storage, file_path).await
+                    {
+                        warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
+                    }
+                }
+            }
+            Err(acquire_err) => {
+                warn!("no connection to clean up uncommitted partition files: {acquire_err}");
+            }
+        }
+        return Err(e);
+    }
+    for partition in &written {
+        info!(
+            "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
+            &partition.view_metadata.view_set_name,
+            &partition.view_metadata.view_instance_id,
+            partition.begin_insert_time(),
+            partition.end_insert_time(),
+            partition.file_path
+        );
+        if let Some(file_path) = &partition.file_path {
+            lake.warm_object(file_path, partition.file_size);
         }
     }
     record_outcome("written");
-    Ok(())
+    Ok(LockedOutcome::Written)
+}
+
+/// The unit's rows as probed, for `write_unit_locked` to tell a concurrent rewrite from them.
+fn unit_rows(unit: &Unit, rows: &[PartitionFreshnessRow]) -> Vec<PartitionFreshnessRow> {
+    unit.rows.iter().map(|&i| rows[i].clone()).collect()
 }
 
 /// A concurrent reader wrote an overlapping unit first. Looks at the rows again, recomputes the
 /// unit (it may have grown), and either drops the write because the concurrent one already
-/// covers it or writes once more, through the same byte-cap rule as the first attempt. A second
-/// conflict is an error.
+/// covers it or writes once more under the grown unit's lock, through the same byte-cap rule as
+/// the first attempt. A second conflict is an error.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_conflict(
     lakehouse: &Arc<LakehouseContext>,
@@ -519,14 +759,13 @@ async fn resolve_conflict(
     cache: &mut Arc<PartitionCache>,
 ) -> Result<()> {
     let pool = &lakehouse.lake().db_pool;
-    let pseudo_bucket = PlannedBucket {
-        range: unit.range,
-        rung: unit.planned_rung.unwrap_or(rung),
-        closed: unit.closed,
-        nb_blocks: 0,
-        nb_objects: 0,
-    };
-    let (units, rows) = settle_units(pool, view_meta, &[pseudo_bucket], unit.range).await?;
+    let (units, rows) = settle_units(
+        &mut *pool.acquire().await?,
+        view_meta,
+        &[pseudo_bucket(unit, rung)],
+        unit.range,
+    )
+    .await?;
     let [grown] = units.as_slice() else {
         anyhow::bail!(
             "recomputing a conflicted unit yielded {} units",
@@ -551,12 +790,14 @@ async fn resolve_conflict(
             let partitions = source_partitions(cache, extract_sources);
             let bytes = |range: TimeRange| source_bytes(&partitions, extract_sources, range);
             let plan = plan_stale_unit(grown, &bytes, max_jit_src_bytes);
-            write_stale_unit(
+            let outcome = write_unit_locked(
                 lakehouse,
                 view,
                 view_meta,
                 cache,
                 grown,
+                rung,
+                &unit_rows(grown, &rows),
                 &spec,
                 &plan,
                 &bytes,
@@ -564,6 +805,13 @@ async fn resolve_conflict(
             )
             .await
             .with_context(|| "writing the on-demand unit after a conflict")?;
+            if matches!(outcome, LockedOutcome::Grown | LockedOutcome::Conflict) {
+                anyhow::bail!(
+                    "on-demand unit [{}, {}) conflicted again after being recomputed",
+                    grown.range.begin.to_rfc3339(),
+                    grown.range.end.to_rfc3339()
+                );
+            }
         }
     }
     Ok(())
@@ -604,10 +852,9 @@ pub async fn update_on_demand_view(
     let (Some(first), Some(last)) = (planned.first(), planned.last()) else {
         return Ok(());
     };
-    let pool = &lakehouse.lake().db_pool;
     let view_meta = view.get_meta();
     let (units, rows) = settle_units(
-        pool,
+        &mut *lakehouse.lake().db_pool.acquire().await?,
         &view_meta,
         &planned,
         TimeRange::new(first.range.begin, last.range.end),
@@ -633,46 +880,43 @@ pub async fn update_on_demand_view(
         }
         let bytes = |range: TimeRange| source_bytes(&src_partitions, extract_sources, range);
         let plan = plan_stale_unit(unit, &bytes, max_jit_src_bytes);
-        match write_stale_unit(
+        let outcome = write_unit_locked(
             &lakehouse,
             &view,
             &view_meta,
             &cache,
             unit,
+            rung,
+            &unit_rows(unit, &rows),
             &spec,
             &plan,
             &bytes,
             max_jit_src_bytes,
         )
         .await
-        {
-            Ok(()) => {}
-            Err(e) if is_overlap_conflict(&e) => {
-                resolve_conflict(
-                    &lakehouse,
-                    &view,
-                    on_demand_sources,
-                    extract_sources,
-                    scope,
-                    max_jit_src_bytes,
-                    &view_meta,
-                    unit,
-                    rung,
-                    &mut snapshot_range,
-                    &mut cache,
-                )
-                .await?;
-                src_partitions = source_partitions(&cache, extract_sources);
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "writing on-demand unit [{}, {})",
-                        unit.range.begin.to_rfc3339(),
-                        unit.range.end.to_rfc3339()
-                    )
-                });
-            }
+        .with_context(|| {
+            format!(
+                "writing on-demand unit [{}, {})",
+                unit.range.begin.to_rfc3339(),
+                unit.range.end.to_rfc3339()
+            )
+        })?;
+        if matches!(outcome, LockedOutcome::Grown | LockedOutcome::Conflict) {
+            resolve_conflict(
+                &lakehouse,
+                &view,
+                on_demand_sources,
+                extract_sources,
+                scope,
+                max_jit_src_bytes,
+                &view_meta,
+                unit,
+                rung,
+                &mut snapshot_range,
+                &mut cache,
+            )
+            .await?;
+            src_partitions = source_partitions(&cache, extract_sources);
         }
     }
 

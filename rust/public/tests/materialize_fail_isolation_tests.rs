@@ -87,6 +87,7 @@ async fn materialize_all_views_isolates_same_group_failures() -> Result<()> {
             WritablePolicy::Require,
             &connection_string,
             &object_store_uri,
+            10,
         )
         .await?,
     );

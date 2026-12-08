@@ -112,6 +112,7 @@ fn row(
         file_schema_hash,
         source_data_hash: existing_count.to_le_bytes().to_vec(),
         file_size: 0,
+        updated: DateTime::<Utc>::UNIX_EPOCH,
     }
 }
 

@@ -40,6 +40,7 @@ fn minute_rows(nb: i32, count: i64, schema: &[u8]) -> Vec<PartitionFreshnessRow>
             file_schema_hash: schema.to_vec(),
             source_data_hash: count.to_le_bytes().to_vec(),
             file_size: 0,
+            updated: DateTime::<Utc>::UNIX_EPOCH,
         })
         .collect()
 }
@@ -143,6 +144,7 @@ fn aligned_convention_treats_a_row_ending_at_the_bucket_end_as_inside() {
         file_schema_hash: SCHEMA.to_vec(),
         source_data_hash: 1_i64.to_le_bytes().to_vec(),
         file_size: 0,
+        updated: DateTime::<Utc>::UNIX_EPOCH,
     };
     let whole = row(bucket.begin, bucket.end);
     assert!(RangeConvention::Aligned.row_inside(&whole, bucket));

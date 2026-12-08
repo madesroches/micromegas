@@ -125,6 +125,7 @@ async fn cross_audience_injected_block_is_excluded_from_materialization() -> Res
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     let ingestion = WebIngestionService::new(lake.clone(), WriteAudience::new("public")?);

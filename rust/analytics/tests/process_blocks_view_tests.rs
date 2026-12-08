@@ -65,6 +65,11 @@ fn bucket(r: TimeRange) -> PlannedBucket {
     }
 }
 
+/// Later than every row's `updated`, so the freshness window never applies.
+fn cutoff() -> DateTime<Utc> {
+    DateTime::<Utc>::UNIX_EPOCH + TimeDelta::days(1)
+}
+
 fn row(r: TimeRange, count: i64) -> PartitionFreshnessRow {
     PartitionFreshnessRow {
         begin_insert_time: r.begin,
@@ -72,6 +77,7 @@ fn row(r: TimeRange, count: i64) -> PartitionFreshnessRow {
         file_schema_hash: blocks_file_schema_hash(),
         source_data_hash: count.to_le_bytes().to_vec(),
         file_size: 0,
+        updated: DateTime::<Utc>::UNIX_EPOCH,
     }
 }
 
@@ -170,7 +176,7 @@ fn straddling_global_partition_leaves_every_bucket_covered() {
     for unit in &units {
         let probe = global_blocks_count(&globals, unit.range).unwrap();
         assert_eq!(
-            judge_unit(unit, &rows, &blocks_file_schema_hash(), probe),
+            judge_unit(unit, &rows, &blocks_file_schema_hash(), probe, cutoff()),
             UnitVerdict::Covered
         );
     }
@@ -191,7 +197,13 @@ fn over_counting_promoted_row_is_stale_then_converges() {
     let probe = global_blocks_count(&globals, units[0].range).unwrap();
     assert_eq!(probe, 9);
     assert_eq!(
-        judge_unit(&units[0], &promoted, &blocks_file_schema_hash(), probe),
+        judge_unit(
+            &units[0],
+            &promoted,
+            &blocks_file_schema_hash(),
+            probe,
+            cutoff()
+        ),
         UnitVerdict::Stale
     );
 
@@ -203,7 +215,13 @@ fn over_counting_promoted_row_is_stale_then_converges() {
     assert_eq!(units[0].range, range(0, 15));
     let probe = global_blocks_count(&globals, units[0].range).unwrap();
     assert_eq!(
-        judge_unit(&units[0], &rewritten, &blocks_file_schema_hash(), probe),
+        judge_unit(
+            &units[0],
+            &rewritten,
+            &blocks_file_schema_hash(),
+            probe,
+            cutoff()
+        ),
         UnitVerdict::Covered
     );
 }

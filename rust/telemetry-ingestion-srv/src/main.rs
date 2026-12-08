@@ -22,6 +22,7 @@ use clap::Parser;
 use micromegas::auth::db_api_key::{ApiKeyTable, dedicated_key_store_pool};
 use micromegas::auth::default_provider::ProviderBuilder;
 use micromegas::ingestion::data_lake_config::DataLakeConfig;
+use micromegas::ingestion::data_lake_connection::db_max_connections;
 use micromegas::ingestion::remote_data_lake::connect_to_remote_data_lake;
 use micromegas::micromegas_main;
 use micromegas::servers::ingestion::serve_ingestion;
@@ -46,8 +47,12 @@ struct Cli {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Cli::parse();
     let cfg = DataLakeConfig::from_env()?;
-    let data_lake =
-        connect_to_remote_data_lake(&cfg.sql_connection_string, &cfg.object_store_uri).await?;
+    let data_lake = connect_to_remote_data_lake(
+        &cfg.sql_connection_string,
+        &cfg.object_store_uri,
+        db_max_connections(10),
+    )
+    .await?;
 
     let auth_provider = if args.disable_auth {
         info!("Authentication disabled (--disable-auth)");

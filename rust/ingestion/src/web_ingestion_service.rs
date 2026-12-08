@@ -1,5 +1,7 @@
 use crate::data_lake_config::DataLakeConfig;
-use crate::data_lake_connection::{DataLakeConnection, WritablePolicy, connect_to_data_lake};
+use crate::data_lake_connection::{
+    DataLakeConnection, WritablePolicy, connect_to_data_lake, db_max_connections,
+};
 use crate::remote_data_lake::migrate_db;
 use crate::write_audience::WriteAudience;
 use anyhow::Context;
@@ -277,6 +279,7 @@ impl WebIngestionService {
             WritablePolicy::Require,
             &cfg.sql_connection_string,
             &cfg.object_store_uri,
+            db_max_connections(10),
         )
         .await?;
         migrate_db(lake.db_pool.clone())

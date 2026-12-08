@@ -24,6 +24,7 @@ async fn connect() -> Result<sqlx::Pool<sqlx::Postgres>> {
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     Ok(lake.db_pool)
