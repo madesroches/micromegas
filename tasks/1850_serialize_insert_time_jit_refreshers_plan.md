@@ -79,15 +79,13 @@ and inserted on the lock's connection, the way `SqlPartitionSpec` does it
   (logging, the empty-source shortcut, `buffer_unordered` dispatch, unknown-format skip).
 - `write` spawns `write_partition_from_rows` and calls it, as today; `write_file` spawns
   `write_partition_file` and returns its `Partition`.
-- `retire_match` and `same_run_ranges` stay on the struct; `write_file` ignores them, the caller
-  passes them to `insert_partition`.
+- `retire_match` and `same_run_ranges` stay on the struct because other views build it too;
+  `write_file` ignores them, the caller passes them to `insert_partition`.
 
 `write_partition_from_blocks` becomes
 `make_block_spec(view_meta, schema, spec, block_processors, retire_match, same_run_ranges) -> Result<BlockPartitionSpec>`
 (the struct construction and the empty check; `Result` because the empty-spec bail and
-`blocks_insert_time_range` can fail), called after the decision with the decided values. The
-`retire_match` and `same_run_ranges` fields stay on the struct because other views build it too.
-Nothing else calls it.
+`blocks_insert_time_range` can fail), called after the decision with the decided values. Nothing else calls it.
 
 ### 3. The decision under the lock (pure)
 
@@ -105,15 +103,15 @@ pub fn decide_locked_bucket(bucket: &JitBucket, view_meta: &ViewMetadata,
 - `Skip` iff `judge_bucket` says `Covered`, except when the coverage comes from branch
   (b) — a single straddling row — and that row is in `doomed`. Then `Write`: this run's cascade
   is about to retire the row, which would leave the bucket with no row at all.
-- The after-conflict call passes `&[]` as `doomed`, which makes it today's
-  `decide_conflict_retry` (`judge_bucket(…, refetched, refetched)`), so the conflict path's
-  behavior is unchanged.
   - A covering straddler that is not doomed was committed after the run started, by a refresher
     at a coarser rung (different lock key) or by a promotion. It covers the bucket, so the bucket
     is skipped; writing `Overlap` over it would delete it and strip coverage from every other
     bucket it spans.
   - Rows inside a bucket are never doomed by another bucket's write: other buckets' spec hulls are
     disjoint from it, so neither `Containment` nor `Overlap` retires reach them.
+- The after-conflict call passes `&[]` as `doomed`, which makes it today's
+  `decide_conflict_retry` (`judge_bucket(…, refetched, refetched)`), so the conflict path's
+  behavior is unchanged.
 
 `doomed` comes from `resolve_bucket_coverage`, which already computes it in its cascade loop: it
 returns `BucketCoverage { verdicts: Vec<Coverage>, doomed: Vec<PartitionFreshnessRow> }`, `doomed`
@@ -145,9 +143,11 @@ block_processors, doomed) -> Result<BucketOutcome>` in `jit_partitions.rs`, mode
    `insert_partition(lake, lock.conn(), partition, retire_match, same_run_ranges ++ earlier
    specs of this bucket, logger)`. Each insert runs in a savepoint and takes its own `Insert` key
    on the lock's session.
-   - A `PartitionOverlapConflict`, or a deadlock (`is_deadlock`: a sqlx `DatabaseError` with
-     SQLSTATE `40P01` anywhere in the error chain, raised by the `Insert` key, the retire or the
-     insert) → `lock.release()` (rolls back the earlier inserts of the bucket too),
+   - A `PartitionOverlapConflict` (checked with the existing `is_overlap_conflict` in
+     `on_demand_jit.rs`, made `pub(crate)`), or a deadlock (`is_deadlock`: a sqlx `DatabaseError`
+     with SQLSTATE `40P01` anywhere in the error chain, raised by the `Insert` key, the retire or
+     the insert; a copy of `is_read_only_violation` in `ingestion/src/data_lake_connection.rs`
+     with `40P01`) → `lock.release()` (rolls back the earlier inserts of the bucket too),
      `delete_orphans` on a pooled connection for every file of the bucket, return `Conflict`.
      A deadlock also counts `deadlock`.
    - Any other insert error → the same cleanup, return the error.
@@ -264,7 +264,8 @@ No-DB unit tests under `rust/analytics/tests/`:
   - `resolve_bucket_coverage`: the existing cascade test also checks that the retired straddler is
     in `doomed`; `buckets_with_independent_rows_do_not_cascade` checks that a covered bucket's
     rows are not.
-- `jit_bucket_coverage_tests.rs`, `is_deadlock`: with a stub `sqlx::error::DatabaseError`, an
+- `jit_bucket_coverage_tests.rs`, `is_deadlock`: with the `FakeDatabaseError` / `fake_db_error(code)`
+  stub `sqlx::error::DatabaseError` pattern from `rust/ingestion/tests/read_write_pool_tests.rs`, an
   error with code `40P01` (directly and wrapped in `anyhow` context) → true; `23P01` and a
   non-database error → false.
 - `block_partition_spec_tests.rs` (new), with the offline context of
@@ -288,10 +289,13 @@ repo rule keeps them out of automated tests.
    for `view=measures/<pid>` per bucket spec, not one per query (promotion's merge logs a
    `nb_partitions=` variant, which is not counted); about 7 `insert_time_jit{outcome="concurrent_covered"}`
    rows per stale bucket (each event is one sample of value 1; count the rows with
-   `SELECT time, value, properties FROM view_instance('measures', '<flight-sql-srv pid>') WHERE name = 'insert_time_jit'`).
+   `SELECT time, value, properties FROM view_instance('measures', '<flight-sql-srv process_id>') WHERE name = 'insert_time_jit'`,
+   where the `process_id` comes from
+   `SELECT process_id FROM processes WHERE exe LIKE '%flight-sql-srv%' ORDER BY start_time DESC LIMIT 1`,
+   as step 2 does for the generator).
    All 8 queries return the same count.
-4. While step 3 runs: `SELECT state, count(*) FROM pg_stat_activity WHERE datname = '<db>' GROUP BY state;` (or compare
-   against a pre-run baseline). Expected: `idle in transaction` is at most the number of buckets
+4. While step 3 runs: `SELECT state, count(*) FROM pg_stat_activity WHERE datname = current_database() GROUP BY state;`
+   run via `python3 local_test_env/db/connect.py` (or compare against a pre-run baseline). Expected: `idle in transaction` is at most the number of buckets
    being extracted at once (about 1 here), since waiters roll back between lock polls.
 5. Repeat step 3 with `log_entries` and `--begin 7d` on half the queries and `--begin 1h` on the
    other half (two rungs). Expected: every query completes, no error in the log, and
