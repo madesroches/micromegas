@@ -93,21 +93,33 @@ Replace `decide_conflict_retry` with:
 pub enum LockedPass { First, AfterConflict }
 pub enum BucketDecision { Skip, Write { retire_match: RetireMatch } }
 pub fn decide_locked_bucket(bucket: &JitBucket, view_meta: &ViewMetadata,
-                            refetched: &[PartitionFreshnessRow], pass: LockedPass)
-                            -> Result<BucketDecision>
+                            refetched: &[PartitionFreshnessRow], doomed: &[PartitionFreshnessRow],
+                            pass: LockedPass) -> Result<BucketDecision>
 ```
 
 - The retire mode of `Write` always comes from `refetched` (`Overlap` iff a refetched row
   straddles the bucket edge), as `judge_bucket`'s stale branch computes it.
 - `AfterConflict`: `Skip` iff `judge_bucket` says `Covered`. This is exactly today's
   `decide_conflict_retry`, so the conflict path's behavior is unchanged.
-- `First`: `Skip` only through branch (a) of `judge_bucket`, coverage by rows **inside** the
-  bucket. Factor that branch into `fn covered_inside(facts, view_meta, inner) -> Result<bool>`,
-  used by both. Coverage by a single straddling row (branch b) leads to `Write`: the run-start
-  verdict already rejected the bucket, and the only way that row passes now while the bucket
-  was stale is the cascade, where a later bucket of this same run is about to retire the row, leaving the bucket with no row at all.
-  Rows inside a bucket are immune to the cascade: other buckets' spec hulls are disjoint from
-  it, so neither `Containment` nor `Overlap` retires reach them.
+- `First`: `Skip` iff `judge_bucket` says `Covered`, except when the coverage comes from branch
+  (b) — a single straddling row — and that row is in `doomed`. Then `Write`: this run's cascade
+  is about to retire the row, which would leave the bucket with no row at all.
+  - A covering straddler that is not doomed was committed after the run started, by a refresher
+    at a coarser rung (different lock key) or by a promotion. It covers the bucket, so the bucket
+    is skipped; writing `Overlap` over it would delete it and strip coverage from every other
+    bucket it spans.
+  - Rows inside a bucket are never doomed by another bucket's write: other buckets' spec hulls are
+    disjoint from it, so neither `Containment` nor `Overlap` retires reach them.
+
+`doomed` comes from `resolve_bucket_coverage`, which already computes it in its cascade loop: it
+returns `BucketCoverage { verdicts: Vec<Coverage>, doomed: Vec<PartitionFreshnessRow> }`, `doomed`
+being the run-start rows its last iteration marks for retirement. A row is matched by
+`(begin_insert_time, end_insert_time, updated)`, so a coarse row rewritten over the same range by
+another refresher after the run started is not mistaken for the doomed one.
+
+Refreshers at different rungs still take different lock keys and are not serialized against each
+other. Their writes are reconciled at insert time by the no-overlap constraint and the
+`AfterConflict` pass, as today; the refresh lock only dedups same-rung extracts.
 
 A concurrent refresher of the same bucket writes rows inside it, so branch (a) is what
 recognizes its work. The `>=` count rule means a waiter whose block snapshot is the same as the
@@ -117,7 +129,7 @@ writes, which is new data, not a duplicate.
 ### 4. `write_bucket_locked`
 
 New `async fn write_bucket_locked(lakehouse, view, view_meta, bucket, same_run_ranges,
-block_processors, pass) -> Result<BucketOutcome>` in `jit_partitions.rs`, modeled on
+block_processors, doomed, pass) -> Result<BucketOutcome>` in `jit_partitions.rs`, modeled on
 `write_unit_locked`:
 
 1. `acquire_refresh_lock(&lake.db_pool, key)` (section 1).
@@ -144,7 +156,7 @@ The whole bucket commits at once, so readers see either its old rows or all of i
 Today each spec commits separately.
 
 Main loop in `update_insert_time_jit_view`: for a stale bucket, call `write_bucket_locked(…,
-LockedPass::First)`; on `Conflict`, call it once more with `LockedPass::AfterConflict`; a second
+&coverage.doomed, LockedPass::First)`; on `Conflict`, call it once more with `LockedPass::AfterConflict`; a second
 `Conflict` is an error. The re-judge under the lock subsumes the unlocked refetch the conflict
 path makes today. `same_run_ranges` is extended with the bucket's spec hulls as today, whatever
 the outcome. `write_spec_with_conflict_retry` is removed. Verdicts are left as they were, so a
@@ -159,8 +171,8 @@ New counter `imetric!("insert_time_jit", "count", outcome = …)` with `written`
 1. `write_partition.rs`: rename `LockPurpose::OnDemandRefresh` to `Refresh` and update its doc;
    update `on_demand_jit.rs` and `analytics/tests/write_partition_tests.rs`.
 2. `block_partition_spec.rs`: factor `stream_blocks`, implement `write_file`.
-3. `jit_partitions.rs`: `covered_inside` out of `judge_bucket`; `LockedPass`, `BucketDecision`,
-   `decide_locked_bucket` replacing `decide_conflict_retry` and `ConflictRetry`;
+3. `jit_partitions.rs`: `resolve_bucket_coverage` returns `BucketCoverage` (verdicts + doomed
+   rows); `LockedPass`, `BucketDecision`, `decide_locked_bucket` replacing `decide_conflict_retry` and `ConflictRetry`;
    `make_block_spec` replacing `write_partition_from_blocks`; `write_bucket_locked`; rewire the
    main loop and remove `write_spec_with_conflict_retry`; the `insert_time_jit` counter.
 4. Comments: point the `write_spec_with_conflict_retry` mention at `write_partition.rs:646` to
@@ -210,6 +222,9 @@ New counter `imetric!("insert_time_jit", "count", outcome = …)` with `written`
 - Insert keys of a multi-spec bucket are held until the outer commit, taken in ascending range
   order; writers that take no refresh lock only take one insert key per transaction, so no wait
   cycle forms.
+- No cross-rung locking (e.g. shared locks on ancestor buckets): it adds lock-ordering analysis
+  and still leaves promotion out; cross-rung duplicate extracts stay wasted work, reconciled at
+  insert time as today. The First pass skips a covering straddler unless this run doomed it (§3).
 - Promotion and the EventTime views (`thread_spans`, `net_spans`) stay outside the refresh lock,
   as the issue scopes them.
 - No live-DB test: duplicate extracts are wasted work with correct results, not a bug witnessed
@@ -227,7 +242,8 @@ New counter `imetric!("insert_time_jit", "count", outcome = …)` with `written`
   one extract, on any replica (#1850); new `insert_time_jit{outcome}` counter; no SQL changes.
   **Minor breaking change:** `LockPurpose::OnDemandRefresh` is renamed `Refresh`;
   `decide_conflict_retry` / `ConflictRetry` are replaced by `decide_locked_bucket` /
-  `BucketDecision`; `write_partition_from_blocks` is replaced by `make_block_spec`.
+  `BucketDecision`; `write_partition_from_blocks` is replaced by `make_block_spec`;
+  `resolve_bucket_coverage` returns `BucketCoverage`.
 
 ## Testing Strategy
 
@@ -238,8 +254,12 @@ No-DB unit tests under `rust/analytics/tests/`:
     (covered → `Skip`; straddler → `Write { Overlap }`; short count → `Write { Containment }`).
   - `First`: inside rows with `>= required` objects → `Skip`, including a surplus and rows from
     differently cut specs; inside rows short of `required` → `Write { Containment }`; a single
-    straddling row covering the hull → `Write { Overlap }` (the cascade case); inside rows plus a
-    straddler → `Write { Overlap }`; inside rows under an old schema → `Write`; no rows → `Write`.
+    straddling row covering the hull, in `doomed` → `Write { Overlap }` (the cascade case); the
+    same row not in `doomed` (a coarser-rung or promoted row) → `Skip`; a doomed row's range
+    rewritten with a newer `updated` → `Skip`; inside rows plus a straddler → `Write { Overlap }`;
+    inside rows under an old schema → `Write`; no rows → `Write`.
+  - `resolve_bucket_coverage`: the existing cascade test also checks that the retired straddler is
+    in `doomed`, and that a covered bucket's rows are not.
 - `block_partition_spec_tests.rs` (new), with the offline context of
   `sql_partition_spec_sort_order_tests.rs` (lazy pool, `InMemory` store) and a stub
   `BlockProcessor`: `write_file` returns an unregistered `Partition` whose insert range and
@@ -270,11 +290,4 @@ repo rule keeps them out of automated tests.
 
 ## Open Questions
 
-- Should the First pass let `Skip` through branch (b) when the covering straddler is not a run-start
-  row? Today a single straddling row covering the bucket leads to `Write { Overlap }` on the First
-  pass, and that retire can delete a coarse row that a concurrent coarser-rung refresher or a
-  promotion just committed, costing the run's other fine buckets their coverage (today's code drops
-  the write in this case). The fix would give `decide_locked_bucket` the run-start candidates, allow
-  the branch (b) skip only when the straddler is not one of them, and reword the §3 rationale
-  ("the only way that row passes now is the cascade" is false for cross-rung refreshers and
-  promotion) and the inside-only Trade-offs reasoning.
+None.
