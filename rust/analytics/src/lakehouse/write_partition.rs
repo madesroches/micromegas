@@ -422,10 +422,10 @@ pub async fn retire_partitions(
 pub enum LockPurpose {
     /// Serializes the insert of a partition (`insert_partition`).
     Insert,
-    /// Held by an on-demand refresher for the whole extract of a unit, so concurrent refreshers
-    /// of the same unit don't each extract it. A separate key space keeps the short insert lock
-    /// of other writers from waiting on an extract.
-    OnDemandRefresh,
+    /// Held for the whole extract of a unit or bucket by a refresher, so concurrent refreshers
+    /// don't each extract it. A separate key space keeps the short insert lock of other writers
+    /// from waiting on an extract.
+    Refresh,
 }
 
 /// Generates a deterministic advisory lock key for a partition range.
@@ -643,7 +643,7 @@ async fn insert_partition_transaction(
     // differently-ranged, already-committed partition before this insert), so two concurrent
     // writers of different, overlapping ranges are instead reconciled afterwards -- by the next
     // `jit_update`'s up-to-date check for thread_spans/net_spans, by `resolve_bucket_coverage` and
-    // `write_spec_with_conflict_retry` for InsertTime JIT buckets -- not by the exclusion
+    // `write_bucket_locked` for InsertTime JIT buckets -- not by the exclusion
     // constraint; see `RetireMatch::Overlap`'s docs.
     instrument_named!(
         sqlx::query("SELECT pg_advisory_xact_lock($1);")

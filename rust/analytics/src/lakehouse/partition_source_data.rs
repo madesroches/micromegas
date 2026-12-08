@@ -37,7 +37,7 @@ pub struct PartitionSourceBlock {
     pub stream: Arc<StreamMetadata>,
     pub process: Arc<ProcessMetadata>,
     /// Wire-format identifier for the block payload — keys per-block dispatch
-    /// in `BlockPartitionSpec` and `write_partition_from_blocks`. Examples:
+    /// in `BlockPartitionSpec`. Examples:
     /// `"micromegas-transit"`, `"otlp/v1/logs"`, `"otlp/v1/metrics"`, `"otlp/v1/traces"`.
     pub format: String,
 }

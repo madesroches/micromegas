@@ -441,7 +441,7 @@ fn lock_purposes_do_not_share_keys() {
     let begin = DateTime::<Utc>::UNIX_EPOCH;
     let end = begin + TimeDelta::hours(1);
     let insert = partition_lock_key(LockPurpose::Insert, "blocks", "pid", begin, end);
-    let refresh = partition_lock_key(LockPurpose::OnDemandRefresh, "blocks", "pid", begin, end);
+    let refresh = partition_lock_key(LockPurpose::Refresh, "blocks", "pid", begin, end);
     assert_ne!(insert, refresh);
     assert_eq!(
         insert,

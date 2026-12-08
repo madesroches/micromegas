@@ -480,7 +480,7 @@ async fn snapshot_sources(
     }
 }
 
-fn is_overlap_conflict(err: &anyhow::Error) -> bool {
+pub(crate) fn is_overlap_conflict(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<PartitionOverlapConflict>().is_some())
 }
@@ -623,7 +623,7 @@ async fn write_unit_locked(
 ) -> Result<LockedOutcome> {
     let lake = lakehouse.lake();
     let key = partition_lock_key(
-        LockPurpose::OnDemandRefresh,
+        LockPurpose::Refresh,
         &view_meta.view_set_name,
         &view_meta.view_instance_id,
         unit.range.begin,
