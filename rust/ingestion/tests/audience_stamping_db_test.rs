@@ -28,6 +28,7 @@ async fn connect() -> Result<micromegas_ingestion::data_lake_connection::DataLak
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await
 }

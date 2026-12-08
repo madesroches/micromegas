@@ -185,6 +185,7 @@ async fn generate_process_jit_partitions_batched_matches_fetch_and_group() -> Re
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await?;
     let ingestion = WebIngestionService::new(lake.clone(), WriteAudience::new("public")?);

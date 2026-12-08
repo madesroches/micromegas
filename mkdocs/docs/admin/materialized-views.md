@@ -130,6 +130,15 @@ time range, so nothing is materialized for ranges nobody reads.
 - **Cost.** The reader who asks pays: one count query per bucket, plus the extract of every stale
   one, before the query itself runs. A dense stale range costs one probe per bucket and one
   write per finer partition it is rewritten as. A 7-day query is about 50 count queries.
+  Concurrent queries over the same stale bucket, on any replica, share one extract: the others
+  wait for it and skip the bucket. A bucket written less than a second ago counts as fresh.
+- **Connections.** Each in-progress extract holds one database connection. The pool defaults to
+  32 connections per `flight-sql-srv` or monolith process and 10 per ingestion or maintenance
+  process (`MICROMEGAS_DB_MAX_CONNECTIONS`). A pool full of extracts makes other queries wait for
+  one to finish, and the sum over all replicas and services must fit under the server's
+  `max_connections`. That budget also includes the dedicated key-store pools (up to 4 dedicated
+  pools of 4 connections each for `flight-sql-srv` and the monolith, plus `telemetry-ingestion-srv`'s
+  auth pool).
 - **`count_src_query` counts the rows of the tables the extract reads**, not `blocks`. For
   example, for an extract over `log_entries`:
 

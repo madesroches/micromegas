@@ -239,6 +239,7 @@ async fn histo_view_test() -> Result<()> {
             WritablePolicy::Require,
             &connection_string,
             &object_store_uri,
+            10,
         )
         .await?,
     );

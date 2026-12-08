@@ -331,11 +331,27 @@ pub fn is_read_only_violation(err: &anyhow::Error) -> bool {
         .is_some_and(|code| code == "25006")
 }
 
-/// Connects to the data lake.
+/// Reads the database pool size from `MICROMEGAS_DB_MAX_CONNECTIONS`, falling back to `default`
+/// when it is unset or not a positive integer.
+pub fn db_max_connections(default: u32) -> u32 {
+    match std::env::var("MICROMEGAS_DB_MAX_CONNECTIONS") {
+        Ok(s) => match s.parse::<u32>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                warn!("Invalid MICROMEGAS_DB_MAX_CONNECTIONS value '{s}', using default {default}");
+                default
+            }
+        },
+        Err(_) => default,
+    }
+}
+
+/// Connects to the data lake, with a database pool of at most `max_connections`.
 pub async fn connect_to_data_lake(
     policy: WritablePolicy,
     db_uri: &str,
     object_store_url: &str,
+    max_connections: u32,
 ) -> Result<DataLakeConnection> {
     info!("connecting to blob storage");
     let (raw_store, root) = BlobStorage::parse_url_opts(object_store_url)
@@ -345,6 +361,7 @@ pub async fn connect_to_data_lake(
     let prefetch =
         prefetch_client.map(|p| Arc::new(PrefixPrefetch::new(p, root)) as Arc<dyn ObjectPrefetch>);
     let pool = pool_options(policy)
+        .max_connections(max_connections)
         .connect(db_uri)
         .await
         .with_context(|| String::from("Connecting to telemetry database"))?;

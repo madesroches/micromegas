@@ -17,7 +17,9 @@ use micromegas_auth::default_provider::ProviderBuilder;
 use micromegas_auth::policy::{AudienceGrants, AudienceReadPolicy, ReadPolicy};
 use micromegas_auth::tower::AuthService;
 use micromegas_auth::types::AuthProvider;
-use micromegas_ingestion::data_lake_connection::{DataLakeConnection, WritablePolicy};
+use micromegas_ingestion::data_lake_connection::{
+    DataLakeConnection, WritablePolicy, db_max_connections,
+};
 use micromegas_ingestion::sql_migration::warn_if_data_lake_schema_stale;
 use micromegas_tracing::prelude::*;
 use std::future::Future;
@@ -268,7 +270,7 @@ impl FlightSqlServerBuilder {
         let lakehouse = if let Some(lh) = self.injected_lakehouse {
             lh
         } else {
-            LakehouseContext::from_env(WritablePolicy::Prefer).await?
+            LakehouseContext::from_env(WritablePolicy::Prefer, db_max_connections(32)).await?
         };
         let data_lake = lakehouse.lake().clone();
         let probe_lake = lakehouse.lake().clone();

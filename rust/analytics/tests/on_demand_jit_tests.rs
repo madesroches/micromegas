@@ -9,8 +9,8 @@ use micromegas_analytics::lakehouse::jit_partitions::PartitionFreshnessRow;
 use micromegas_analytics::lakehouse::lakehouse_context::LakehouseContext;
 use micromegas_analytics::lakehouse::log_view::LogViewMaker;
 use micromegas_analytics::lakehouse::on_demand_jit::{
-    StaleUnitPlan, Unit, UnitVerdict, judge_unit, plan_stale_unit, plan_units, promotion_targets,
-    source_bytes, split_promotion,
+    LockedDecision, StaleUnitPlan, Unit, UnitVerdict, decide_locked, judge_unit, plan_stale_unit,
+    plan_units, promotion_targets, rewritten_since, source_bytes, split_promotion,
 };
 use micromegas_analytics::lakehouse::partition::Partition;
 use micromegas_analytics::lakehouse::partition_cache::NullPartitionProvider;
@@ -58,6 +58,11 @@ fn bucket(r: TimeRange, rung: TimeDelta, closed: bool) -> PlannedBucket {
     }
 }
 
+/// Later than every row's `updated`, so the freshness window never applies.
+fn cutoff() -> DateTime<Utc> {
+    DateTime::<Utc>::UNIX_EPOCH + TimeDelta::days(1)
+}
+
 fn row(r: TimeRange, count: i64, schema: &[u8]) -> PartitionFreshnessRow {
     PartitionFreshnessRow {
         begin_insert_time: r.begin,
@@ -65,6 +70,7 @@ fn row(r: TimeRange, count: i64, schema: &[u8]) -> PartitionFreshnessRow {
         file_schema_hash: schema.to_vec(),
         source_data_hash: count.to_le_bytes().to_vec(),
         file_size: 0,
+        updated: DateTime::<Utc>::UNIX_EPOCH,
     }
 }
 
@@ -85,7 +91,10 @@ fn empty_bucket_is_a_unit_without_rows_and_is_stale() {
     assert_eq!(units[0].range, range(0, 60));
     assert!(units[0].rows.is_empty());
     assert_eq!(units[0].planned_rung, Some(HOUR));
-    assert_eq!(judge_unit(&units[0], &[], &SCHEMA, 0), UnitVerdict::Stale);
+    assert_eq!(
+        judge_unit(&units[0], &[], &SCHEMA, 0, cutoff()),
+        UnitVerdict::Stale
+    );
 }
 
 #[test]
@@ -94,7 +103,7 @@ fn exact_row_matching_the_count_is_covered() {
     let units = plan_units(&[hour_bucket(true)], &rows);
     assert_eq!(units[0].rows, vec![0]);
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 42),
+        judge_unit(&units[0], &rows, &SCHEMA, 42, cutoff()),
         UnitVerdict::Covered
     );
 }
@@ -104,7 +113,7 @@ fn an_empty_partition_row_covers_a_zero_count() {
     let rows = vec![row(range(0, 60), 0, &SCHEMA)];
     let units = plan_units(&[hour_bucket(true)], &rows);
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 0),
+        judge_unit(&units[0], &rows, &SCHEMA, 0, cutoff()),
         UnitVerdict::Covered
     );
 }
@@ -114,11 +123,11 @@ fn count_mismatch_is_stale() {
     let rows = vec![row(range(0, 60), 42, &SCHEMA)];
     let units = plan_units(&[hour_bucket(true)], &rows);
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 43),
+        judge_unit(&units[0], &rows, &SCHEMA, 43, cutoff()),
         UnitVerdict::Stale
     );
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 41),
+        judge_unit(&units[0], &rows, &SCHEMA, 41, cutoff()),
         UnitVerdict::Stale
     );
 }
@@ -129,11 +138,11 @@ fn fine_rows_summing_to_the_count_are_covered() {
     let units = plan_units(&[hour_bucket(true)], &rows);
     assert_eq!(units[0].rows.len(), 60);
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 600),
+        judge_unit(&units[0], &rows, &SCHEMA, 600, cutoff()),
         UnitVerdict::Covered
     );
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 601),
+        judge_unit(&units[0], &rows, &SCHEMA, 601, cutoff()),
         UnitVerdict::Stale
     );
 }
@@ -178,7 +187,7 @@ fn schema_hash_mismatch_is_stale() {
     let units = plan_units(&[hour_bucket(true)], &rows);
     assert_eq!(units[0].rows, vec![0]);
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 42),
+        judge_unit(&units[0], &rows, &SCHEMA, 42, cutoff()),
         UnitVerdict::Stale
     );
 }
@@ -196,7 +205,7 @@ fn touching_neighbor_rows_are_not_absorbed() {
     assert_eq!(units[0].rows, vec![1]);
     assert_eq!(units[0].planned_rung, Some(HOUR));
     assert_eq!(
-        judge_unit(&units[0], &rows, &SCHEMA, 42),
+        judge_unit(&units[0], &rows, &SCHEMA, 42, cutoff()),
         UnitVerdict::Covered
     );
 }
@@ -626,5 +635,228 @@ async fn regenerate_partitions_rejects_an_on_demand_view() {
     assert!(
         format!("{err}").contains("od_view is an on-demand view"),
         "unexpected error: {err}"
+    );
+}
+
+fn row_updated(
+    r: TimeRange,
+    count: i64,
+    schema: &[u8],
+    updated: DateTime<Utc>,
+) -> PartitionFreshnessRow {
+    PartitionFreshnessRow {
+        updated,
+        ..row(r, count, schema)
+    }
+}
+
+/// `fresh_after` of the freshness tests: rows `RECENT` are at or after it, rows `OLD` before.
+fn fresh_after() -> DateTime<Utc> {
+    base()
+}
+
+fn recent() -> DateTime<Utc> {
+    base() + TimeDelta::seconds(1)
+}
+
+fn old() -> DateTime<Utc> {
+    base() - TimeDelta::seconds(1)
+}
+
+fn hour_unit(rows: &[PartitionFreshnessRow]) -> Unit {
+    plan_units(&[hour_bucket(true)], rows).remove(0)
+}
+
+#[test]
+fn recent_rows_covering_the_unit_are_covered_despite_a_count_mismatch() {
+    let rows = vec![row_updated(range(0, 60), 42, &SCHEMA, recent())];
+    let unit = hour_unit(&rows);
+    assert_eq!(
+        judge_unit(&unit, &rows, &SCHEMA, 99, fresh_after()),
+        UnitVerdict::Covered
+    );
+}
+
+#[test]
+fn one_row_older_than_the_window_is_stale_on_a_count_mismatch() {
+    let rows = vec![
+        row_updated(range(0, 30), 1, &SCHEMA, recent()),
+        row_updated(range(30, 60), 1, &SCHEMA, old()),
+    ];
+    let unit = hour_unit(&rows);
+    assert_eq!(
+        judge_unit(&unit, &rows, &SCHEMA, 99, fresh_after()),
+        UnitVerdict::Stale
+    );
+}
+
+#[test]
+fn recent_rows_under_an_old_schema_are_stale() {
+    let rows = vec![row_updated(range(0, 60), 42, &[9], recent())];
+    let unit = hour_unit(&rows);
+    assert_eq!(
+        judge_unit(&unit, &rows, &SCHEMA, 99, fresh_after()),
+        UnitVerdict::Stale
+    );
+}
+
+#[test]
+fn a_unit_without_rows_is_stale_whatever_the_window() {
+    let unit = hour_unit(&[]);
+    assert_eq!(
+        judge_unit(&unit, &[], &SCHEMA, 0, fresh_after()),
+        UnitVerdict::Stale
+    );
+}
+
+#[test]
+fn recent_rows_that_do_not_tile_the_unit_are_stale() {
+    let unit_rows = |rows: Vec<PartitionFreshnessRow>| {
+        let unit = Unit {
+            range: range(0, 60),
+            rows: (0..rows.len()).collect(),
+            closed: true,
+            planned_rung: Some(HOUR),
+        };
+        (unit, rows)
+    };
+    let gap = vec![
+        row_updated(range(0, 20), 1, &SCHEMA, recent()),
+        row_updated(range(30, 60), 1, &SCHEMA, recent()),
+    ];
+    let short_start = vec![row_updated(range(10, 60), 1, &SCHEMA, recent())];
+    let short_end = vec![row_updated(range(0, 50), 1, &SCHEMA, recent())];
+    for rows in [gap, short_start, short_end] {
+        let (unit, rows) = unit_rows(rows);
+        assert_eq!(
+            judge_unit(&unit, &rows, &SCHEMA, 99, fresh_after()),
+            UnitVerdict::Stale
+        );
+    }
+}
+
+#[test]
+fn recent_rows_tiling_the_unit_out_of_order_are_covered() {
+    let rows = vec![
+        row_updated(range(30, 60), 1, &SCHEMA, recent()),
+        row_updated(range(0, 30), 1, &SCHEMA, recent()),
+    ];
+    let unit = hour_unit(&rows);
+    assert_eq!(
+        judge_unit(&unit, &rows, &SCHEMA, 99, fresh_after()),
+        UnitVerdict::Covered
+    );
+}
+
+#[test]
+fn rewritten_since_requires_every_row_to_be_new() {
+    let seen = vec![row_updated(range(0, 60), 42, &SCHEMA, old())];
+    let rewritten = vec![row_updated(range(0, 60), 50, &SCHEMA, recent())];
+    assert!(rewritten_since(
+        &hour_unit(&rewritten),
+        &rewritten,
+        &seen,
+        &SCHEMA
+    ));
+    assert!(!rewritten_since(&hour_unit(&seen), &seen, &seen, &SCHEMA));
+
+    let mixed = vec![
+        row_updated(range(0, 30), 1, &SCHEMA, old()),
+        row_updated(range(30, 60), 1, &SCHEMA, recent()),
+    ];
+    let seen_first = vec![mixed[0].clone()];
+    assert!(!rewritten_since(
+        &hour_unit(&mixed),
+        &mixed,
+        &seen_first,
+        &SCHEMA
+    ));
+}
+
+#[test]
+fn rewritten_since_is_false_without_rows_or_with_an_old_schema() {
+    assert!(!rewritten_since(&hour_unit(&[]), &[], &[], &SCHEMA));
+    let old_schema = vec![row_updated(range(0, 60), 1, &[9], recent())];
+    assert!(!rewritten_since(
+        &hour_unit(&old_schema),
+        &old_schema,
+        &[],
+        &SCHEMA
+    ));
+}
+
+#[test]
+fn a_row_with_the_same_range_and_a_different_updated_is_new() {
+    let seen = vec![row_updated(range(0, 60), 42, &SCHEMA, old())];
+    let rewritten = vec![row_updated(range(0, 60), 42, &SCHEMA, recent())];
+    assert!(rewritten_since(
+        &hour_unit(&rewritten),
+        &rewritten,
+        &seen,
+        &SCHEMA
+    ));
+}
+
+#[test]
+fn rewritten_since_needs_the_new_rows_to_tile_the_unit() {
+    let partial = vec![row_updated(range(0, 30), 1, &SCHEMA, recent())];
+    let unit = Unit {
+        range: range(0, 60),
+        rows: vec![0],
+        closed: true,
+        planned_rung: Some(HOUR),
+    };
+    assert!(!rewritten_since(&unit, &partial, &[], &SCHEMA));
+}
+
+#[test]
+fn decide_locked_reports_a_grown_unit() {
+    let rows = vec![row_updated(range(0, 90), 1, &SCHEMA, recent())];
+    let unit = hour_unit(&[]);
+    let grown = plan_units(&[hour_bucket(true)], &rows);
+    assert_eq!(grown[0].range, range(0, 90));
+    assert_eq!(
+        decide_locked(&unit, &grown, &rows, &[], &SCHEMA, 1, fresh_after()),
+        LockedDecision::Grown
+    );
+}
+
+#[test]
+fn decide_locked_skips_a_unit_rewritten_while_waiting() {
+    let seen = vec![row_updated(range(0, 60), 42, &SCHEMA, old())];
+    let unit = hour_unit(&seen);
+    let rewritten = vec![row_updated(
+        range(0, 60),
+        50,
+        &SCHEMA,
+        old() - TimeDelta::hours(1),
+    )];
+    let regrown = plan_units(&[hour_bucket(true)], &rewritten);
+    assert_eq!(
+        decide_locked(
+            &unit,
+            &regrown,
+            &rewritten,
+            &seen,
+            &SCHEMA,
+            99,
+            fresh_after()
+        ),
+        LockedDecision::Covered
+    );
+}
+
+#[test]
+fn decide_locked_judges_unchanged_rows_by_count() {
+    let seen = vec![row_updated(range(0, 60), 42, &SCHEMA, old())];
+    let unit = hour_unit(&seen);
+    let same = plan_units(&[hour_bucket(true)], &seen);
+    assert_eq!(
+        decide_locked(&unit, &same, &seen, &seen, &SCHEMA, 42, fresh_after()),
+        LockedDecision::Covered
+    );
+    assert_eq!(
+        decide_locked(&unit, &same, &seen, &seen, &SCHEMA, 43, fresh_after()),
+        LockedDecision::Write
     );
 }

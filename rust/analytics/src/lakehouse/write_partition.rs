@@ -12,13 +12,15 @@ use datafusion::{
     },
 };
 use micromegas_ingestion::data_lake_connection::DataLakeConnection;
+use micromegas_telemetry::blob_storage::BlobStorage;
 use micromegas_tracing::prelude::*;
 use object_store::ObjectStoreExt;
 use object_store::buffered::BufWriter;
-use sqlx::Row;
+use sqlx::{Connection, PgConnection, PgPool, Row};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, atomic::AtomicI64};
+use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 use super::{partition::Partition, partition_source_data, view::ViewMetadata};
@@ -414,19 +416,124 @@ pub async fn retire_partitions(
     Ok(())
 }
 
-/// Generate a deterministic advisory lock key for a partition
-fn generate_partition_lock_key(
+/// What an advisory lock key guards. It is hashed into the key so two purposes never collide on
+/// the same (view, instance, range).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LockPurpose {
+    /// Serializes the insert of a partition (`insert_partition`).
+    Insert,
+    /// Held by an on-demand refresher for the whole extract of a unit, so concurrent refreshers
+    /// of the same unit don't each extract it. A separate key space keeps the short insert lock
+    /// of other writers from waiting on an extract.
+    OnDemandRefresh,
+}
+
+/// Generates a deterministic advisory lock key for a partition range.
+pub fn partition_lock_key(
+    purpose: LockPurpose,
     view_set_name: &str,
     view_instance_id: &str,
     begin_insert_time: DateTime<Utc>,
     end_insert_time: DateTime<Utc>,
 ) -> i64 {
     let mut hasher = DefaultHasher::new();
+    purpose.hash(&mut hasher);
     view_set_name.hash(&mut hasher);
     view_instance_id.hash(&mut hasher);
     begin_insert_time.hash(&mut hasher);
     end_insert_time.hash(&mut hasher);
     hasher.finish() as i64
+}
+
+/// Delay before retry number `attempt` (0-based) of the refresh lock: 50 ms doubling up to 2 s,
+/// scaled by `0.5 + 0.5 * jitter` (`jitter` in `[0, 1]`) so waiters on one key don't retry in
+/// lockstep.
+pub fn refresh_lock_delay(attempt: u32, jitter: f64) -> Duration {
+    const BASE_MS: u64 = 50;
+    const CAP_MS: u64 = 2000;
+    let backoff_ms = BASE_MS
+        .saturating_mul(1u64.checked_shl(attempt).unwrap_or(u64::MAX))
+        .min(CAP_MS);
+    Duration::from_micros(((backoff_ms * 1000) as f64 * (0.5 + 0.5 * jitter)).round() as u64)
+}
+
+/// A transaction-scoped advisory lock held on its own pooled connection. The holder does all its
+/// database work on [`RefreshLock::conn`]: advisory locks are re-entrant per session, so a
+/// connection shared between two refreshers would hand both the lock.
+pub struct RefreshLock {
+    transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl RefreshLock {
+    /// The connection that owns the lock.
+    pub fn conn(&mut self) -> &mut PgConnection {
+        &mut self.transaction
+    }
+
+    /// Commits what the holder wrote on the lock's connection and releases the lock.
+    pub async fn commit(self) -> Result<()> {
+        instrument_named!(self.transaction.commit(), "sql_transaction_commit")
+            .await
+            .with_context(|| "committing the refresh lock transaction")
+    }
+
+    /// Releases the lock when nothing was written. A failure is only logged: the lock goes away
+    /// with the session either way.
+    pub async fn release(self) {
+        if let Err(e) = self.transaction.rollback().await {
+            warn!("releasing the refresh lock failed: {e:?}");
+        }
+    }
+}
+
+/// Takes the advisory lock `key` for the lifetime of the returned [`RefreshLock`], polling with a
+/// jittered backoff until it is free. No connection is held while waiting, so waiters don't fill
+/// the pool. There is no deadline: cancelling the caller ends the wait, and dropping the lock
+/// queues the rollback that sqlx flushes when the connection returns to the pool.
+pub async fn acquire_refresh_lock(pool: &PgPool, key: i64) -> Result<RefreshLock> {
+    let mut attempt: u32 = 0;
+    loop {
+        let mut transaction = instrument_named!(pool.begin(), "sql_transaction_begin")
+            .await
+            .with_context(|| "beginning the refresh lock transaction")?;
+        // Scoped to this transaction so the connection, idle for the length of the extract,
+        // survives a server-wide timeout shorter than an extract. The bound still frees the key
+        // if a bug ever leaks the transaction.
+        sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '30min';")
+            .execute(&mut *transaction)
+            .await
+            .with_context(|| "setting idle_in_transaction_session_timeout")?;
+        let acquired: bool = instrument_named!(
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1);")
+                .bind(key)
+                .fetch_one(&mut *transaction),
+            "sql_advisory_try_lock"
+        )
+        .await
+        .with_context(|| "trying the refresh advisory lock")?;
+        if acquired {
+            return Ok(RefreshLock { transaction });
+        }
+        transaction
+            .rollback()
+            .await
+            .with_context(|| "giving back the connection while waiting for the refresh lock")?;
+        tokio::time::sleep(refresh_lock_delay(attempt, rand::random::<f64>())).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Runs `delete_if_orphan` on every file of `partitions`, logging failures.
+pub(crate) async fn delete_orphans(
+    conn: &mut PgConnection,
+    blob_storage: &BlobStorage,
+    partitions: &[Partition],
+) {
+    for file_path in partitions.iter().filter_map(|p| p.file_path.as_ref()) {
+        if let Err(cleanup_err) = delete_if_orphan(conn, blob_storage, file_path).await {
+            warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
+        }
+    }
 }
 
 /// Deletes `file_path` from object storage unless a partition row references it.
@@ -435,11 +542,15 @@ fn generate_partition_lock_key(
 /// tell us whether the file is orphaned. Check the authoritative state instead: the path carries
 /// a per-write UUID, so if no `lakehouse_partitions` row references it, nothing ever will and it
 /// is safe to delete.
-pub(crate) async fn delete_if_orphan(lake: &DataLakeConnection, file_path: &str) -> Result<()> {
+pub(crate) async fn delete_if_orphan(
+    conn: &mut PgConnection,
+    blob_storage: &BlobStorage,
+    file_path: &str,
+) -> Result<()> {
     let referenced = instrument_named!(
         sqlx::query("SELECT 1 FROM lakehouse_partitions WHERE file_path = $1 LIMIT 1;")
             .bind(file_path)
-            .fetch_optional(&lake.db_pool),
+            .fetch_optional(&mut *conn),
         "sql_select_partition_file_referenced"
     )
     .await
@@ -447,7 +558,7 @@ pub(crate) async fn delete_if_orphan(lake: &DataLakeConnection, file_path: &str)
     .is_some();
     if !referenced {
         let path = object_store::path::Path::from(file_path);
-        lake.blob_storage
+        blob_storage
             .inner()
             .delete(&path)
             .await
@@ -464,23 +575,28 @@ pub(crate) async fn delete_if_orphan(lake: &DataLakeConnection, file_path: &str)
 /// `rust/analytics/tests/` (an external crate) can drive the SQL plumbing directly in a
 /// persistence round-trip test, mirroring `thread_spans_view::update_partition`'s reason for
 /// being `pub`.
+///
+/// Runs in a transaction opened on `conn`: a plain `BEGIN` on a pooled connection, a savepoint on
+/// a [`RefreshLock`]'s, where only the savepoint rolls back on failure.
 #[span_fn]
 pub async fn insert_partition(
     lake: &DataLakeConnection,
+    conn: &mut PgConnection,
     partition: &Partition,
     retire_match: RetireMatch,
     same_run_ranges: &[TimeRange],
     logger: Arc<dyn Logger>,
 ) -> Result<()> {
     let result =
-        insert_partition_transaction(lake, partition, retire_match, same_run_ranges, logger).await;
+        insert_partition_transaction(&mut *conn, partition, retire_match, same_run_ranges, logger)
+            .await;
     if result.is_err()
         && let Some(file_path) = &partition.file_path
     {
         // The insert failed. A failed commit may still have been applied server-side, so we
         // can't assume the file is unreferenced -- delete_if_orphan checks and deletes only if
         // nothing references it. Best-effort: never mask the original error.
-        if let Err(cleanup_err) = delete_if_orphan(lake, file_path).await {
+        if let Err(cleanup_err) = delete_if_orphan(conn, &lake.blob_storage, file_path).await {
             warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
         }
     }
@@ -489,21 +605,22 @@ pub async fn insert_partition(
 
 #[span_fn]
 async fn insert_partition_transaction(
-    lake: &DataLakeConnection,
+    conn: &mut PgConnection,
     partition: &Partition,
     retire_match: RetireMatch,
     same_run_ranges: &[TimeRange],
     logger: Arc<dyn Logger>,
 ) -> Result<()> {
     // Generate deterministic lock key for this partition
-    let lock_key = generate_partition_lock_key(
+    let lock_key = partition_lock_key(
+        LockPurpose::Insert,
         &partition.view_metadata.view_set_name,
         &partition.view_metadata.view_instance_id,
         partition.begin_insert_time(),
         partition.end_insert_time(),
     );
 
-    let mut transaction = instrument_named!(lake.db_pool.begin(), "sql_transaction_begin").await?;
+    let mut transaction = instrument_named!(conn.begin(), "sql_transaction_begin").await?;
 
     debug!(
         "[PARTITION_LOCK] view={}/{} time_range=[{}, {}] lock_key={} - acquiring advisory lock",
@@ -613,14 +730,14 @@ async fn insert_partition_transaction(
         }
     };
 
-    // Commit the transaction (this also releases the advisory lock). On failure the transaction
-    // rolls back and the caller's delete_if_orphan reclaims the now-unreferenced parquet file.
+    // On failure the transaction rolls back and the caller's delete_if_orphan reclaims the
+    // now-unreferenced parquet file.
     instrument_named!(transaction.commit(), "sql_transaction_commit")
         .await
         .with_context(|| "commit")?;
 
     info!(
-        "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
+        "[PARTITION_WRITE_REGISTERED] view={}/{} time_range=[{}, {}] file_path={:?}",
         &partition.view_metadata.view_set_name,
         &partition.view_metadata.view_instance_id,
         partition.begin_insert_time(),
@@ -638,42 +755,43 @@ async fn insert_partition_transaction(
 /// On any failure every file of `partitions` that no row references is deleted, as
 /// `insert_partition` does for its single file; a `PartitionOverlapConflict` rolls the whole
 /// transaction back.
+///
+/// Like `insert_partition`, runs in a transaction opened on `conn`.
 #[span_fn]
 pub async fn insert_partitions_replacing(
     lake: &DataLakeConnection,
+    conn: &mut PgConnection,
     view_meta: &ViewMetadata,
     unit_range: TimeRange,
     partitions: &[Partition],
     logger: Arc<dyn Logger>,
 ) -> Result<()> {
-    let result =
-        insert_partitions_replacing_transaction(lake, view_meta, unit_range, partitions, logger)
-            .await;
+    let result = insert_partitions_replacing_transaction(
+        &mut *conn, view_meta, unit_range, partitions, logger,
+    )
+    .await;
     if result.is_err() {
-        for file_path in partitions.iter().filter_map(|p| p.file_path.as_ref()) {
-            if let Err(cleanup_err) = delete_if_orphan(lake, file_path).await {
-                warn!("delete_if_orphan failed for {file_path}: {cleanup_err}");
-            }
-        }
+        delete_orphans(conn, &lake.blob_storage, partitions).await;
     }
     result
 }
 
 #[span_fn]
 async fn insert_partitions_replacing_transaction(
-    lake: &DataLakeConnection,
+    conn: &mut PgConnection,
     view_meta: &ViewMetadata,
     unit_range: TimeRange,
     partitions: &[Partition],
     logger: Arc<dyn Logger>,
 ) -> Result<()> {
-    let lock_key = generate_partition_lock_key(
+    let lock_key = partition_lock_key(
+        LockPurpose::Insert,
         &view_meta.view_set_name,
         &view_meta.view_instance_id,
         unit_range.begin,
         unit_range.end,
     );
-    let mut transaction = instrument_named!(lake.db_pool.begin(), "sql_transaction_begin").await?;
+    let mut transaction = instrument_named!(conn.begin(), "sql_transaction_begin").await?;
     instrument_named!(
         sqlx::query("SELECT pg_advisory_xact_lock($1);")
             .bind(lock_key)
@@ -729,7 +847,7 @@ async fn insert_partitions_replacing_transaction(
 
     for partition in partitions {
         info!(
-            "[PARTITION_WRITE_COMMIT] view={}/{} time_range=[{}, {}] file_path={:?} - lock released",
+            "[PARTITION_WRITE_REGISTERED] view={}/{} time_range=[{}, {}] file_path={:?}",
             &partition.view_metadata.view_set_name,
             &partition.view_metadata.view_instance_id,
             partition.begin_insert_time(),
@@ -1129,9 +1247,22 @@ pub async fn write_partition_from_rows(
     let file_size = partition.file_size;
     let warm_file_path = partition.file_path.clone();
     // On failure insert_partition reclaims the now-unreferenced parquet file via delete_if_orphan.
-    insert_partition(&lake, &partition, retire_match, &same_run_ranges, logger)
+    let mut conn = lake
+        .db_pool
+        .acquire()
         .await
-        .with_context(|| "insert_partition")?;
+        .with_context(|| "acquiring a connection to insert the partition")?;
+    insert_partition(
+        &lake,
+        &mut conn,
+        &partition,
+        retire_match,
+        &same_run_ranges,
+        logger,
+    )
+    .await
+    .with_context(|| "insert_partition")?;
+    drop(conn);
 
     // The file is now durable in S3 and registered in PostgreSQL: warm the
     // object cache with its key so the follow-up query's first read is a

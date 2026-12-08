@@ -30,7 +30,7 @@ const VIEW_SET_NAME: &str = "log_entries";
 
 async fn lakehouse() -> Result<Arc<LakehouseContext>> {
     ensure_telemetry_guard();
-    LakehouseContext::from_env(WritablePolicy::Require).await
+    LakehouseContext::from_env(WritablePolicy::Require, 10).await
 }
 
 fn admin_caller() -> CallerContext {

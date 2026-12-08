@@ -40,6 +40,7 @@ async fn connect() -> Result<DataLakeConnection> {
         WritablePolicy::Require,
         &connection_string,
         &object_store_uri,
+        10,
     )
     .await
 }
@@ -111,6 +112,7 @@ async fn max_sort_key_time_survives_insert_and_read_back() -> Result<()> {
     );
     insert_partition(
         &lake,
+        &mut *lake.db_pool.acquire().await?,
         &partition_some,
         RetireMatch::Containment,
         &[],
@@ -131,6 +133,7 @@ async fn max_sort_key_time_survives_insert_and_read_back() -> Result<()> {
     );
     insert_partition(
         &lake,
+        &mut *lake.db_pool.acquire().await?,
         &partition_none,
         RetireMatch::Containment,
         &[],

@@ -119,6 +119,7 @@ fn freshness_row(p: &Partition) -> PartitionFreshnessRow {
         file_schema_hash: p.view_metadata.file_schema_hash.clone(),
         source_data_hash: p.source_data_hash.clone(),
         file_size: p.file_size,
+        updated: p.updated,
     }
 }
 

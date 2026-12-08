@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 async fn lakehouse() -> Result<Arc<LakehouseContext>> {
     ensure_telemetry_guard();
-    LakehouseContext::from_env(WritablePolicy::Require).await
+    LakehouseContext::from_env(WritablePolicy::Require, 10).await
 }
 
 fn caller(is_admin: bool, grant_selectors: &[&str]) -> CallerContext {

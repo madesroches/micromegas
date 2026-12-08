@@ -71,12 +71,18 @@ impl LakehouseContext {
     }
 
     /// Reads MICROMEGAS_SQL_CONNECTION_STRING and MICROMEGAS_OBJECT_STORE_URI,
-    /// connects to the data lake under `policy`, runs lakehouse migrations, and creates the
-    /// runtime environment.
-    pub async fn from_env(policy: WritablePolicy) -> Result<Arc<Self>> {
+    /// connects to the data lake under `policy` with a database pool of at most
+    /// `max_connections`, runs lakehouse migrations, and creates the runtime environment.
+    pub async fn from_env(policy: WritablePolicy, max_connections: u32) -> Result<Arc<Self>> {
         let cfg = DataLakeConfig::from_env()?;
         let data_lake = Arc::new(
-            connect_to_data_lake(policy, &cfg.sql_connection_string, &cfg.object_store_uri).await?,
+            connect_to_data_lake(
+                policy,
+                &cfg.sql_connection_string,
+                &cfg.object_store_uri,
+                max_connections,
+            )
+            .await?,
         );
         migrate_lakehouse(data_lake.db_pool.clone())
             .await

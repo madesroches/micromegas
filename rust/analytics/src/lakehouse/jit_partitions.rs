@@ -1077,8 +1077,9 @@ pub async fn generate_process_jit_partitions(
 }
 
 /// One `lakehouse_partitions` candidate row, as fetched by `fetch_freshness_candidates`:
-/// `(begin_insert_time, end_insert_time, file_schema_hash, source_data_hash, file_size)`. Fields
-/// are `pub` so `analytics/tests/` can build rows directly, without a live database.
+/// `(begin_insert_time, end_insert_time, file_schema_hash, source_data_hash, file_size,
+/// updated)`. Fields are `pub` so `analytics/tests/` can build rows directly, without a live
+/// database.
 #[derive(Debug, Clone)]
 pub struct PartitionFreshnessRow {
     pub begin_insert_time: DateTime<Utc>,
@@ -1086,18 +1087,20 @@ pub struct PartitionFreshnessRow {
     pub file_schema_hash: Vec<u8>,
     pub source_data_hash: Vec<u8>,
     pub file_size: i64,
+    /// When the writer stamped the partition.
+    pub updated: DateTime<Utc>,
 }
 
 /// Fetches every `lakehouse_partitions` row for `view_meta` whose insert range *inclusively
 /// overlaps* `range` (`begin_insert_time <= range.end AND end_insert_time >= range.begin`), with
 /// the narrowing applied in Rust by the caller (`spec_is_up_to_date`, `resolve_bucket_coverage`).
 pub async fn fetch_freshness_candidates(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     view_meta: &ViewMetadata,
     range: TimeRange,
 ) -> Result<Vec<PartitionFreshnessRow>> {
     let rows = sqlx::query(
-        "SELECT begin_insert_time, end_insert_time, file_schema_hash, source_data_hash, file_size
+        "SELECT begin_insert_time, end_insert_time, file_schema_hash, source_data_hash, file_size, updated
          FROM lakehouse_partitions
          WHERE view_set_name = $1
          AND view_instance_id = $2
@@ -1109,7 +1112,7 @@ pub async fn fetch_freshness_candidates(
     .bind(&*view_meta.view_instance_id)
     .bind(range.end)
     .bind(range.begin)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await
     .with_context(|| "fetching freshness candidates")?;
     rows.into_iter()
@@ -1120,6 +1123,7 @@ pub async fn fetch_freshness_candidates(
                 file_schema_hash: r.try_get("file_schema_hash")?,
                 source_data_hash: r.try_get("source_data_hash")?,
                 file_size: r.try_get("file_size")?,
+                updated: r.try_get("updated")?,
             })
         })
         .collect()
@@ -1200,11 +1204,14 @@ pub async fn is_jit_partition_up_to_date(
     let (min_insert_time, max_insert_time) =
         get_part_insert_time_range(spec).with_context(|| "get_event_time_range")?;
     let candidates = instrument_named!(
-        fetch_freshness_candidates(
-            pool,
-            &view_meta,
-            TimeRange::new(min_insert_time, max_insert_time),
-        ),
+        async {
+            fetch_freshness_candidates(
+                &mut *pool.acquire().await?,
+                &view_meta,
+                TimeRange::new(min_insert_time, max_insert_time),
+            )
+            .await
+        },
         "sql_select_matching_partitions"
     )
     .await?;
@@ -1458,7 +1465,7 @@ async fn write_spec_with_conflict_retry(
     }
     let facts = bucket_facts(bucket)?;
     let refetched = fetch_freshness_candidates(
-        &lakehouse.lake().db_pool,
+        &mut *lakehouse.lake().db_pool.acquire().await?,
         view_meta,
         TimeRange::new(
             facts.range.begin.min(facts.hull.begin),
@@ -1510,11 +1517,14 @@ pub async fn update_insert_time_jit_view(
     };
     let view_meta = view.get_meta();
     let candidates = instrument_named!(
-        fetch_freshness_candidates(
-            &lakehouse.lake().db_pool,
-            &view_meta,
-            TimeRange::new(first.planned.range.begin, last.planned.range.end),
-        ),
+        async {
+            fetch_freshness_candidates(
+                &mut *lakehouse.lake().db_pool.acquire().await?,
+                &view_meta,
+                TimeRange::new(first.planned.range.begin, last.planned.range.end),
+            )
+            .await
+        },
         "sql_select_freshness_candidates"
     )
     .await?;

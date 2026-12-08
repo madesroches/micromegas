@@ -26,6 +26,7 @@ The gRPC listener binds to `0.0.0.0:50051` by default; change it with
 |---|---|---|
 | `MICROMEGAS_SQL_CONNECTION_STRING` | Yes | PostgreSQL connection for lake metadata |
 | `MICROMEGAS_OBJECT_STORE_URI` | Yes | Object store holding the partitions; see [Object Storage](object-storage.md) |
+| `MICROMEGAS_DB_MAX_CONNECTIONS` | No | Maximum size of the PostgreSQL connection pool (default `32`). Each in-progress [on-demand](materialized-views.md#on-demand-views) extract holds one connection for its whole duration. The sum over every replica and service must fit under the server's `max_connections` |
 | `MICROMEGAS_OIDC_CONFIG` | No | OIDC configuration JSON |
 | `MICROMEGAS_STATIC_TABLES_URL` | No | Location of static lookup tables to load at startup; any [Object Storage](object-storage.md) URI form |
 | `MICROMEGAS_AUTH_CACHE_TTL_SECONDS` | No | Shared whole-table snapshot cache TTL, in seconds, for the API-key, audience-grant, settings, and local-group (`admins` and any `group:` selector) stores — default `60`. Membership and admin changes take effect within this TTL per process. See [Groups](groups.md) |

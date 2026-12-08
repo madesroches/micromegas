@@ -46,6 +46,7 @@ pub async fn migrate_db(pool: sqlx::Pool<sqlx::Postgres>) -> Result<()> {
 pub async fn connect_to_remote_data_lake(
     db_uri: &str,
     object_store_url: &str,
+    max_connections: u32,
 ) -> Result<DataLakeConnection> {
     info!("connecting to blob storage");
     let (raw_store, root) = BlobStorage::parse_url_opts(object_store_url)
@@ -55,6 +56,7 @@ pub async fn connect_to_remote_data_lake(
     let prefetch =
         prefetch_client.map(|p| Arc::new(PrefixPrefetch::new(p, root)) as Arc<dyn ObjectPrefetch>);
     let pool = read_write_pool_options()
+        .max_connections(max_connections)
         .connect(db_uri)
         .await
         .with_context(|| String::from("Connecting to telemetry database"))?;

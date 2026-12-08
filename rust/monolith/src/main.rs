@@ -33,7 +33,7 @@ use micromegas::auth::default_provider::ProviderBuilder;
 use micromegas::auth::policy::{AudienceReadPolicy, ReadPolicy};
 use micromegas::config::local_connect_addr;
 use micromegas::ingestion::data_lake_config::DataLakeConfig;
-use micromegas::ingestion::data_lake_connection::read_write_pool_options;
+use micromegas::ingestion::data_lake_connection::{db_max_connections, read_write_pool_options};
 use micromegas::ingestion::remote_data_lake::connect_to_remote_data_lake;
 use micromegas::ingestion::sql_migration::warn_if_data_lake_schema_stale;
 use micromegas::micromegas_main;
@@ -195,9 +195,13 @@ async fn main() -> Result<()> {
     let lakehouse: Option<Arc<LakehouseContext>> = if roles.needs_lakehouse() {
         let cfg = DataLakeConfig::from_env()?;
         info!("Connecting to data lake (migrate_db + migrate_lakehouse)");
-        let lake = connect_to_remote_data_lake(&cfg.sql_connection_string, &cfg.object_store_uri)
-            .await
-            .with_context(|| "connecting to data lake")?;
+        let lake = connect_to_remote_data_lake(
+            &cfg.sql_connection_string,
+            &cfg.object_store_uri,
+            db_max_connections(32),
+        )
+        .await
+        .with_context(|| "connecting to data lake")?;
         let lh = LakehouseContext::from_connection(Arc::new(lake))
             .await
             .with_context(|| "building LakehouseContext")?;

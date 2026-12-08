@@ -7,7 +7,8 @@ use futures::stream::BoxStream;
 use micromegas_analytics::lakehouse::async_parquet_writer::AsyncParquetWriter;
 use micromegas_analytics::lakehouse::view::ViewMetadata;
 use micromegas_analytics::lakehouse::write_partition::{
-    PartitionRowSet, write_partition_file, write_rows_and_track_times,
+    LockPurpose, PartitionRowSet, partition_lock_key, refresh_lock_delay, write_partition_file,
+    write_rows_and_track_times,
 };
 use micromegas_analytics::response_writer::ResponseWriter;
 use micromegas_analytics::time::TimeRange;
@@ -420,4 +421,30 @@ async fn zero_row_file_is_deleted_inline_when_cleanup_registration_fails() {
     );
     assert_eq!(inner.list(None).count().await, 0);
     assert_eq!(deletes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn refresh_lock_delay_doubles_up_to_the_cap() {
+    assert_eq!(refresh_lock_delay(0, 1.0), Duration::from_millis(50));
+    assert_eq!(refresh_lock_delay(0, 0.0), Duration::from_millis(25));
+    assert_eq!(refresh_lock_delay(1, 1.0), Duration::from_millis(100));
+    assert_eq!(refresh_lock_delay(2, 1.0), Duration::from_millis(200));
+    assert_eq!(refresh_lock_delay(5, 1.0), Duration::from_millis(1600));
+    assert_eq!(refresh_lock_delay(6, 1.0), Duration::from_secs(2));
+    assert_eq!(refresh_lock_delay(6, 0.0), Duration::from_secs(1));
+    assert_eq!(refresh_lock_delay(63, 1.0), Duration::from_secs(2));
+    assert_eq!(refresh_lock_delay(u32::MAX, 1.0), Duration::from_secs(2));
+}
+
+#[test]
+fn lock_purposes_do_not_share_keys() {
+    let begin = DateTime::<Utc>::UNIX_EPOCH;
+    let end = begin + TimeDelta::hours(1);
+    let insert = partition_lock_key(LockPurpose::Insert, "blocks", "pid", begin, end);
+    let refresh = partition_lock_key(LockPurpose::OnDemandRefresh, "blocks", "pid", begin, end);
+    assert_ne!(insert, refresh);
+    assert_eq!(
+        insert,
+        partition_lock_key(LockPurpose::Insert, "blocks", "pid", begin, end)
+    );
 }
