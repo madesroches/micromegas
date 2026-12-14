@@ -159,6 +159,7 @@ existing reference text instead of repeating it.
 ## Decisions
 
 - AFK: Applied the review fix: the streaming sort-merge and peak ≈ k × batch × row-width claims are restricted to daemon merges; query time only claims more partitions in range means more files and concurrent readers (query session keeps `repartition_file_scans` on and lacks `plan_sorted_merge`'s forced settings).
+- Implementation: The batch-size setting is linked to `flight-sql.md` (which documents `datafusion.execution.batch_size`); `maintenance.md` does not mention it, so it is linked only for the memory-budget row.
 
 ## Documentation
 

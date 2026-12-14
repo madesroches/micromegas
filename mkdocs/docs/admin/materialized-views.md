@@ -8,6 +8,8 @@ both without a restart. A view defined without `update_group` is [on-demand](#on
 instead: the daemon never touches it, and queries materialize the partitions covering their own
 time range.
 
+For guidance on keeping a view cheap to maintain and query, see [Designing Efficient Views](efficient-views.md).
+
 The unit being defined is exactly the same kind of view the built-in `log_stats` table is: a
 query that extracts rows into a partition (`extract_query`), a query that checks whether the
 source data has changed since the last materialization (`count_src_query`), and a query that
@@ -70,7 +72,7 @@ if you prefer it and have no embedded quotes to escape.
 | `source_partition_delta` | No (default `'1 day'`) | How wide a fresh partition may be, as `'<n> <unit>'` (`second(s)`, `minute(s)`, `hour(s)`, `day(s)`). Rejected on an on-demand view, which uses `max_jit_src_data` instead |
 | `merge_partition_delta` | No (defaults to `source_partition_delta`) | How wide a merged partition may be. Rejected on an on-demand view, which uses `max_jit_src_data` instead |
 | `max_jit_src_data` | No (default `'1 GB'`) | On-demand views only, rejected with `update_group`. The most source data, as `'<n> <unit>'` with `B`, `KB`, `MB` or `GB` (case insensitive, base 1024), that writing one partition may read. See [On-demand views](#on-demand-views) |
-| `merge_sort_order` | No | Comma-separated column list the merged output is sorted by, enabling a streaming k-way merge instead of a buffering sort |
+| `merge_sort_order` | No | Comma-separated column list the merged output is sorted by. Switches the merge from a sequential concatenation to a k-way sort-merge, which a re-aggregating merge needs; see [Designing Efficient Views](efficient-views.md) |
 | `description` | No | Markdown usage guide, served to every caller in the `description` column of [`list_view_sets()`](functions-reference.md#list_view_sets). Must not be empty |
 
 An unrecognized option name is rejected outright rather than silently ignored.
