@@ -28,7 +28,7 @@ Behavior the new page describes, checked in code:
   `tasks/completed/1392_kway_merge_sorted_partitions_plan.md`). Without `merge_sort_order` the
   merge is a **concatenate**: every input partition in one file group, read by one sequential
   reader (`repartition_file_scans = false`). With `merge_sort_order` it is a **sort-merge**
-  (`ScanOrdering::PerFile`, `merge.rs:348`): one ordered reader per input partition, collapsed by
+  (`ScanOrdering::PerFile`, `merge.rs:349`): one ordered reader per input partition, collapsed by
   a `SortPreservingMergeExec`. The sort-merge applies only when every input partition certifies
   the sort order and at least one is non-empty; otherwise `SqlBatchView::merge_partitions` falls
   back to concatenate (`sql_batch_view.rs:413-420`), e.g. for partitions written before the option
@@ -45,7 +45,7 @@ Behavior the new page describes, checked in code:
   stale ones re-extracts from source. In steady state a daemon merge has k ≤ 60 (seconds →
   minute, minutes → hour) or k ≤ 24 (hours → day). Missed or failed passes leave finer partitions
   that the next wider pass merges directly (`create_merged_partition` merges every partition fully
-  inside the slot regardless of width, `merge.rs:409-411`), so k can reach hundreds or thousands
+  inside the slot regardless of width, `merge.rs:415-420`), so k can reach hundreds or thousands
   (up to 3,600 one-second partitions in an hour pass). The widest partition the daemon writes is
   the larger of the two deltas, capped by the 1-day pass.
 - **Query path**: querying `<name>` runs `merge_partitions_query` over every partition the query
@@ -104,7 +104,7 @@ existing reference text instead of repeating it.
 6. **Extract-side cost.** Filter the range on `insert_time` (link Author obligations for the
    chained-view exception) via
    `materialized-views.md#author-obligations-not-enforced-but-easy-to-get-wrong`. Daemon views count `blocks` in `count_src_query`; on-demand views
-   count the extract's table (link On-demand views). Use the lowest valid `update_group`: views
+   count the extract's table (link On-demand views). Reuse an existing valid `update_group` (strictly greater than every view it reads) rather than inventing a new one: views
    can share a group, and each distinct group adds one partition-list fetch per daemon pass.
 7. **Daemon-updated vs. on-demand.** Omit `update_group` when a view is read rarely or over
    narrow ranges, so nothing is materialized for ranges nobody reads and the reader pays instead;
