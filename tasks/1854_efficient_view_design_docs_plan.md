@@ -32,8 +32,8 @@ Behavior the new page describes, checked in code:
   a `SortPreservingMergeExec`. The sort-merge applies only when every input partition certifies
   the sort order and at least one is non-empty; otherwise `SqlBatchView::merge_partitions` falls
   back to concatenate (`sql_batch_view.rs:413-420`), e.g. for partitions written before the option
-  was added. A merge query that re-aggregates (`GROUP BY`) over unordered input
-  plans a hash aggregate that holds every group; over the sort-merged input it streams.
+  was added. In a daemon merge, a merge query that re-aggregates (`GROUP BY`) over unordered
+  input plans a hash aggregate that holds every group; over the sort-merged input it streams.
 - **Batch size** is 8,192 rows by default, configurable via the DataFusion settings
   (`datafusion.execution.batch_size`; see `mkdocs/docs/admin/flight-sql.md` and `maintenance.md`). Each of the k sort-merge streams holds at least one decoded batch; a partition with
   fewer rows than one batch is held whole.
@@ -49,10 +49,12 @@ Behavior the new page describes, checked in code:
   (up to 3,600 one-second partitions in an hour pass). The widest partition the daemon writes is
   the larger of the two deltas, capped by the 1-day pass.
 - **Query path**: querying `<name>` runs `merge_partitions_query` over every partition the query
-  range selects (`sql_batch_view.rs:377-400`), in the normal query session. For a view that
-  declares `merge_sort_order`, the partition count a reader's range covers is the k of the
-  query-time sort-merge; without one the scan is parallel. A small `merge_partition_delta` (e.g. `1 hour`) means a 7-day query
-  merges 168+ partitions.
+  range selects (`sql_batch_view.rs:377-400`), in the normal query session, not
+  `make_merge_session_context` (`merge.rs:47-73`): `repartition_file_scans` stays on and the
+  streaming settings forced in `plan_sorted_merge` (`merge.rs:116-127`) do not apply (see
+  `flight-sql.md`), so a query gets no guaranteed streaming sort-merge even with
+  `merge_sort_order`. More partitions in range means more files read and more concurrent readers;
+  a small `merge_partition_delta` (e.g. `1 hour`) means a 7-day query reads 168+ partitions.
 - **Update groups**: `run_update_groups` (`maintenance.rs:59`) fetches the overlapping partition
   list (`PartitionCache::fetch_overlapping_insert_range`) once per distinct group per pass. Each
   extra distinct group costs one more partition-list query on every pass, every second.
@@ -80,8 +82,9 @@ existing reference text instead of repeating it.
    compressed — the implementer recomputes the numbers so they are consistent). Explain where k
    comes from: ≤ 60 or ≤ 24 for a steady-state daemon merge (the ladder above; missed or failed
    passes leave finer partitions that the next wider pass merges directly, so k can be far
-   larger), and the number of partitions in range for a query, which `merge_partition_delta`
-   controls. State the batch size as 8,192 rows by default, configurable via the DataFusion
+   larger). The formula applies to daemon merges only; a query over the view is not guaranteed a
+   streaming sort-merge, but its partition count (set by `merge_partition_delta`) still sets how
+   many files and concurrent readers it uses. State the batch size as 8,192 rows by default, configurable via the DataFusion
    settings (link `maintenance.md`). Link the `MICROMEGAS_DATAFUSION_MEMORY_BUDGET_MB` row in
    [maintenance.md](maintenance.md), which already explains readers per strategy, instead of
    repeating it.
@@ -99,7 +102,7 @@ existing reference text instead of repeating it.
 5. **Sizing `source_partition_delta` and `merge_partition_delta`.** `source_partition_delta`
    is the widest insert-time range a single extract covers: lower it for high-volume sources.
    `merge_partition_delta` sets the widest partition the daemon writes (the larger of the two
-   deltas, capped by the 1-day pass): larger means fewer partitions per query (lower query-time k, fewer files) at the cost
+   deltas, capped by the 1-day pass): larger means fewer partitions per query (fewer files and concurrent readers) at the cost
    of a bigger daemon merge; `1 day` suits low-volume aggregates, `1 hour` a high-volume view.
 6. **Extract-side cost.** Filter the range on `insert_time` (link Author obligations for the
    chained-view exception) via
@@ -152,6 +155,10 @@ existing reference text instead of repeating it.
 - **No "narrow your view" section.** The issue originally proposed one; it was dropped because
   adding columns often makes a view cheaper to query. Row width is covered only as a merge-memory
   factor.
+
+## Decisions
+
+- AFK: Applied the review fix: the streaming sort-merge and peak ≈ k × batch × row-width claims are restricted to daemon merges; query time only claims more partitions in range means more files and concurrent readers (query session keeps `repartition_file_scans` on and lacks `plan_sorted_merge`'s forced settings).
 
 ## Documentation
 
