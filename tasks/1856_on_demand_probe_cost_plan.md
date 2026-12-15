@@ -80,7 +80,7 @@ a merged file cannot avoid.
 ### `view_partitions_for_insert_range`
 
 ```sql
-SELECT SUM(num_rows) AS count
+SELECT COALESCE(SUM(num_rows), 0) AS count
 FROM view_partitions_for_insert_range('log_entries', 'global', '{begin}', '{end}')
 ```
 
@@ -98,12 +98,15 @@ the live provider.
   has no per-row filter, so the audience rule is `list_partitions`' rather than
   `view_instance`'s: `'global'` is returned only when `global_rows_visible(view_set_name)`, a UUID
   instance only when it is in `readable_ids`, and the result is empty when
-  denied. Probe sessions run as maintenance (`ReadScope::All`) and are unaffected. Follow
+  denied. Do not reuse `view_instance`'s `authorize_view_instance`: it would leak `'global'`
+  partition rows to scoped callers. Probe sessions run as maintenance (`ReadScope::All`) and are
+  unaffected. Follow
   `list_partitions`: `IdKind::ProcessOrStream`, the (async) guard and provider calls in
   `TableProvider::scan`, and an empty result for an instance id that is neither a UUID nor
   `'global'`.
-- `begin`/`end` accept RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, so the
-  `count` column passes `check_count_query_schema`, and the `{begin}`/`{end}` rule still holds.
+- `begin`/`end` accept RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, and `COALESCE(..., 0)` keeps
+  an empty range at 0 (a bare `SUM` is NULL there and `fetch_sql_partition_spec` reads the value
+  without a null check), so the `count` column passes `check_count_query_schema`, and the `{begin}`/`{end}` rule still holds.
 - `QueryPartitionProvider` gains `fetch_insert_range(view_set_name, view_instance_id,
   insert_range, file_schema_hash)`, since `fetch`'s range means event time in the live provider:
   `PartitionCache` filters its partitions (as `fetch` does today, with the same bail when the
@@ -254,6 +257,7 @@ buckets, refreshed every 60 s:
 - `rust/analytics/src/lakehouse/merge.rs`
 - `rust/analytics/src/lakehouse/batch_update.rs`
 - `rust/analytics/tests/session_range_tests.rs`
+- `rust/analytics/tests/audience_guard_tests.rs`
 - `rust/analytics/tests/on_demand_jit_tests.rs`
 - `mkdocs/docs/admin/materialized-views.md`
 - `mkdocs/docs/admin/efficient-views.md`
@@ -344,10 +348,18 @@ Unit tests (no DB):
     row.
   - `promotion_targets` (via the `targets_for` helper, next to `promotion_targets_eligibility`):
     a `CoveredPerRow` unit is promoted like a `Covered` one.
-- `PartitionCache::fetch_insert_range`: overlap by insert time, view/instance/schema filtering,
+- In `rust/analytics/tests/session_range_tests.rs` (it already imports `PartitionCache` and has
+  `make_offline_lakehouse_context`):
+  - `PartitionCache::fetch_insert_range`: overlap by insert time, view/instance/schema filtering,
   straddling partitions included whole.
-- The table function over a `PartitionCache` session: rows and `SUM(num_rows)` for a range;
-  current schema only.
+  - The table function over a `PartitionCache` session: rows and `COALESCE(SUM(num_rows), 0)`
+    for a range (0 on an empty range); current schema only.
+- Audience gate, in `rust/analytics/tests/audience_guard_tests.rs` (reusing `unroutable_index()`
+  and `audiences()`; `global_rows_visible` does no I/O): over a `PartitionCache` holding a
+  `'global'` `log_entries` partition, with `AudienceGuard::new(audiences(&["team-alpha"]), false,
+  vec![], unroutable_index())`, `view_partitions_for_insert_range('log_entries', 'global', ...)`
+  returns no rows; with `lakehouse_admin = true`, or `log_entries` among the public view sets, it
+  returns them; an id that is neither a UUID nor `'global'` returns nothing.
 
 `LivePartitionProvider::fetch_insert_range` needs a real Postgres; per the project's testing
 rule no live-DB test is added for a new feature. It is covered by the manual steps.
