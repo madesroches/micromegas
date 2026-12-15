@@ -14,11 +14,7 @@ This plan lets a view's `count_src_query` count source *partition rows* instead 
 through a new table function, `view_partitions_for_insert_range`, served from the probe's snapshot.
 Such a count reads no parquet. It is not additive across partitions (a source partition
 straddling two buckets counts whole in each), so the judge and promotion learn to handle
-non-additive counts, detected from the probe's numbers rather than from the count's SQL: a unit
-whose rows' summed count exceeds its fresh count is still covered when its rows tile it and each
-row matches a count over its own range, and a partition promoted from such a unit records a count
-over its own range instead of the sum of its inputs. The probes also run concurrently, with a
-bound.
+non-additive counts. The probes also run concurrently, with a bound.
 
 ## Current State
 
@@ -383,3 +379,14 @@ rule no live-DB test is added for a new feature. It is covered by the manual ste
 3. On a test environment with merged hourly partitions, read the last hour of an on-demand view
    over `measures` with a partition count, repeatedly. Expected: a few seconds per read, one
    slower read after each hourly merge, and `covered_per_row` for units over the byte cap.
+
+## Open Questions
+
+- Should the target-to-count-range decision for the promotion-count fill move into a pure `pub`
+  function (e.g. `promotion_count_ranges(units, verdicts, targets) -> Vec<Option<TimeRange>>`,
+  returning the inputs' hull only for targets inside a `CoveredPerRow` unit), with
+  `update_on_demand_view` running the async count per `Some` range and a unit test in
+  `on_demand_jit_tests.rs` (Covered gives None, CoveredPerRow gives the hull, split children map
+  to their own unit)? As written the fill lives in async code needing a `LakehouseContext` and
+  DB, so no offline test covers it, and a wrong fill would loop split, per-row cover, re-promote
+  and rewrite on every read with only ordinary-looking metrics.
