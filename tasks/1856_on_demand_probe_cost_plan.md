@@ -50,7 +50,7 @@ bound.
   `SessionRange::Snapshot` session over `cache.filter_insert_range(range)`, substitutes
   `{begin}`/`{end}` into `count_src_query`, and runs it (`fetch_sql_partition_spec`). On-demand
   views use `SnapshotScope::AllViews` (l. 356).
-- `rust/analytics/src/lakehouse/query.rs`: `register_functions` (l. 147) registers
+- `rust/analytics/src/lakehouse/query.rs`: `register_lakehouse_functions` (l. 143) registers
   `view_instance` with the session's `part_provider` and `list_partitions` with the DB pool only
   (`list_partitions` always queries live Postgres, unfiltered).
 - `rust/analytics/src/lakehouse/partition_cache.rs`: `QueryPartitionProvider::fetch` filters by
@@ -86,20 +86,25 @@ FROM view_partitions_for_insert_range('log_entries', 'global', '{begin}', '{end}
 
 `view_partitions_for_insert_range(view_set_name, view_instance_id, begin, end)` returns the
 partitions of that view instance, under its current file schema, whose insert range overlaps
-`[begin, end)`, each whole. Columns are the same as `list_partitions()`. The rows come from the
+`[begin, end)`, each whole. Columns are those of `list_partitions()` without
+`partition_format_version`. The rows come from the
 session's partition provider: in a probe's count session that is the snapshot the extract reads,
 so the count is consistent with the extract and runs no Postgres query; in a user session it is
 the live provider.
 
-- New file `view_partitions_table_function.rs`, registered in `register_functions` next to
-  `view_instance`, with `part_provider`, `view_factory` (for the instance's current file schema
-  hash, as `view_instance` resolves it) and the call's `AudienceGuard`, which checks the
-  `(view_set_name, view_instance_id)` pair as `view_instance` does.
+- New file `view_partitions_table_function.rs`, registered in `register_lakehouse_functions`
+  next to `view_instance`, with `part_provider`, `view_factory` (for the instance's current file
+  schema hash, as `view_instance` resolves it) and the call's `AudienceGuard`. Partition metadata
+  has no per-row filter, so the audience rule is `list_partitions`' rather than
+  `view_instance`'s: `'global'` is returned only when `global_rows_visible(view_set_name)`, a UUID
+  instance only when it is in `readable_ids` (or authorized), and the result is empty when
+  denied. Probe sessions run as maintenance (`ReadScope::All`) and are unaffected.
 - `begin`/`end` accept RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, so the
   `count` column passes `check_count_query_schema`, and the `{begin}`/`{end}` rule still holds.
 - `QueryPartitionProvider` gains `fetch_insert_range(view_set_name, view_instance_id,
   insert_range, file_schema_hash)`, since `fetch`'s range means event time in the live provider:
-  `PartitionCache` filters its partitions (as `fetch` does today), `LivePartitionProvider` runs
+  `PartitionCache` filters its partitions (as `fetch` does today, with the same bail when the
+  range is wider than the cache), `LivePartitionProvider` runs
   `begin_insert_time < $end AND end_insert_time > $begin` with the view, instance and schema
   filters, `NullPartitionProvider` returns nothing. The two test providers in
   `rust/analytics/tests/session_range_tests.rs` implement it too.
@@ -128,16 +133,11 @@ has not seen: Stale. Only `Σ > probed` can be a non-additive count over unchang
 removed data (retention, a source rewrite with fewer rows); the per-row check below separates the
 two. Late data, the common change for a data count, gives `Σ < probed` and never pays for it.
 
-Daemon-updated views may use partition counts too, unchanged: `verify_overlapping_partitions`
-(`batch_update.rs:23`) compares the summed hashes of a range's partitions with the range's count
-and merges only when they match, so a straddling source rebuilds the range from source instead
-of merging it. That costs a rebuild, never a wrong partition, and a merge that does run had a
-matching sum, so its summed hash is correct.
-
 ### Judge
 
-`UnitVerdict` gains `CoveredPerRow`; the compiler lists every match on it (`decide_locked`,
-`promotion_targets`, the update loop, `resolve_conflict`), each treating it as covered.
+`UnitVerdict` gains `CoveredPerRow`. Only `resolve_conflict` matches exhaustively; the
+comparisons in `promotion_targets` (l. 395) and the update loop (l. 876) must treat it as covered
+(e.g. `matches!`). `decide_locked` needs no change, since `judge_unit` never returns it.
 `probe_unit` keeps its callers:
 
 ```text
@@ -171,10 +171,11 @@ place of `covered`; `resolve_conflict` records `conflict_dropped` for either cov
 `Some(n)` is written as the merged partition's `source_data_hash`, `None` keeps the sum of the
 inputs. `batch_update.rs` and process JIT promotion pass `None`.
 
-`promotion_targets` sets it only for targets taken from a `CoveredPerRow` unit:
-`update_on_demand_view` fills it with the count over the hull of the target's inputs (the range
-`promote_one` merges), from `make_batch_partition_spec` over the snapshot. A unit covered by
-`Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
+`promotion_targets` leaves it `None`; `update_on_demand_view` fills it afterwards for each target
+whose bucket lies inside a `CoveredPerRow` unit's range (each target lies inside exactly one
+unit, since `split_promotion` recurses only within `unit.range`), with the count over the hull of
+the target's inputs (the range `promote_one` merges), from `make_batch_partition_spec` over the
+snapshot. A unit covered by `Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
 rows inside a child bucket is that child's count too, and `None` stays exact. Without the count,
 a merge of a `CoveredPerRow` unit would record an inflated sum and be rewritten on the next
 probe, undoing the merge.
@@ -185,7 +186,8 @@ probe, undoing the merge.
 
 ```text
 probes = stream::iter(&units)
-    .map(|unit| probe_unit(..., unit, &rows))
+    .map(|unit| async { probe_unit(..., unit, &rows).await
+        .map(|(spec, v)| (matches!(v, Stale).then_some(spec), v)) })   // Covered drops its spec
     .buffered(PROBE_CONCURRENCY)        // order preserved, first error aborts
     .try_collect()
 for (unit, (spec, verdict)) in zip(units, probes):
@@ -274,8 +276,10 @@ buckets, refreshed every 60 s:
 - Partition counts are opt-in, through the count query; data counts keep today's semantics and
   cost.
 - A unit with a hole is stale under the per-row check; only odd leftovers pay a rewrite.
-- Daemon-updated views may use partition counts; where sources straddle their partitions, the
-  daemon rebuilds instead of merging.
+- Daemon-updated views may use partition counts, unchanged: `verify_overlapping_partitions`
+  (`batch_update.rs:23`) merges only when the summed hashes match the range's count, so where
+  sources straddle their partitions the daemon rebuilds instead of merging; a merge that does run
+  had a matching sum, so its summed hash is correct.
 - Whether a count is additive is never declared or inferred from its SQL; the judge and
   promotion act on `Σ` against the fresh count.
 - `ProcessBlocksView` keeps its infinite byte cap. The per-row check applies to it as to any
@@ -297,8 +301,16 @@ buckets, refreshed every 60 s:
     switching an existing view to it rewrites each bucket once. A daemon-updated view may use
     it too; where a source partition straddles its partitions, the daemon rebuilds the range
     instead of merging it.
+  - `count_src_query` row of the Options table (l. 67): it currently says a daemon-updated view
+    must count a raw, insert_time-bearing source table (never the view's own extract source) and
+    an on-demand view counts the table its extract reads; allow a partition count through
+    `view_partitions_for_insert_range`, for daemon-updated views too.
+  - The bullet at l. 146 ("counts the rows of the tables the extract reads, not blocks"): reword
+    its heading so it allows a partition count.
 - `mkdocs/docs/admin/efficient-views.md`: recommend the partition count for on-demand views over
-  dense sources.
+  dense sources; l. 83 ("A daemon-updated view counts blocks...; an on-demand view counts the
+  table its extract reads") must allow a partition count through
+  `view_partitions_for_insert_range`, including for daemon-updated views.
 - `mkdocs/docs/query-guide/functions-reference.md`: the new table function, next to
   `list_partitions`.
 
@@ -311,8 +323,8 @@ Unit tests (no DB):
     row.
   - the per-row verdict: `CoveredPerRow` when every row matches its own count, `Stale` on one
     mismatching row.
-  - `promotion_targets`: a count requested only for targets of `CoveredPerRow` units; a
-    `CoveredPerRow` unit is promoted like a `Covered` one.
+  - `promotion_targets`: `source_count` is `None` on every target; a `CoveredPerRow` unit is
+    promoted like a `Covered` one.
 - `PartitionCache::fetch_insert_range`: overlap by insert time, view/instance/schema filtering,
   straddling partitions included whole.
 - The table function over a `PartitionCache` session: rows and `SUM(num_rows)` for a range;
@@ -332,3 +344,8 @@ rule no live-DB test is added for a new feature. It is covered by the manual ste
 3. On a test environment with merged hourly partitions, read the last hour of an on-demand view
    over `measures` with a partition count, repeatedly. Expected: a few seconds per read, one
    slower read after each hourly merge, and `covered_per_row` for units over the byte cap.
+
+## Open Questions
+
+- Should update_group validation resolve the view set named by a count's `view_partitions_for_insert_range('X', ...)` literal and include it in `max_group`, or is it documented as an author obligation? Validation only collects sources from `MaterializedView` table scans (`view_definition.rs:400-416`), so a daemon-updated view counting a view set in the same or later group that its extract doesn't read would count an incomplete snapshot and rebuild every pass at the newest edge; the code can't settle a choice between a new validation mechanism and a documented risk.
+- The planned no-DB per-row verdict test (Testing Strategy) can't be written as is: the per-row loop lives in private async `probe_unit`, which needs a `LakehouseContext` and a real `make_batch_partition_spec`, and the only fake `View` (`session_range_tests.rs:75`) leaves it `unimplemented!`. Apply the fix of extracting a pure function in `on_demand_jit.rs` (unit rows and per-row counts in, verdict out, called by `probe_unit`) and targeting the test at it, or drop that test bullet?
