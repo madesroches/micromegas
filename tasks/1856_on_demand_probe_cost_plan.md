@@ -116,7 +116,7 @@ Option<i64>`, defaulting to `None`. `SqlBatchView` implements it with the functi
 `cache.filter_insert_range(range)`. `make_batch_partition_spec` computes the same value from the
 partitions it hands the count session and passes it to `SqlPartitionSpec`, which sets it on the
 `Partition` returned by `SqlPartitionSpec::write_file`; on-demand JIT sets it there before
-registration. The daemon path (`SqlPartitionSpec::write`) writes `None`. The shared `Partition`
+registration. The shared `Partition`
 literal in `write_partition_file` (`write_partition.rs`) sets `source_row_count: None`.
 
 Merged partitions (promotion, daemon merges) and other specs get `None`: the next probe of such
@@ -217,7 +217,6 @@ concurrent probes over the same merged file was not measured.
 | today, repeat read | 27–115 s | 3.5–27 s |
 | plan, steady state | ~2–3 s | ~1–2 s |
 | plan, first read after the hourly merge | ~10–15 s | ~3–5 s |
-| same, count filtered like the extract | ~1.5–2 s | < 1 s |
 
 - Steady state: ~0.2–0.5 s of metadata, 58 hits with no query, and the two open-edge minutes
   counted (~0.5–1 s, concurrently) and extracted (~0.3–0.4 s each).
@@ -226,10 +225,6 @@ concurrent probes over the same merged file was not measured.
   `log_entries`, 8 at a time. Only the first reader on any replica pays it.
 - The first read after deployment counts every bucket once, since existing rows have no
   recorded row count.
-- A plain count inside a merged hour costs more than the extract: 1.8–2.8 s against 0.3 s for
-  `measures`. Repeating the extract's filters in `count_src_query` brings it to 0.25 s (0.1 s for
-  `log_entries`), because the filtered columns prune row groups that `insert_time` alone cannot.
-  The row-count check is unaffected: it sums whole source partitions whatever the count filters.
 - Cold reads of a range never read before stay dominated by the sequential extracts and writes.
 
 ## Implementation Steps
@@ -245,15 +240,17 @@ concurrent probes over the same merged file was not measured.
    `count_sources`.
 4. `on_demand_jit.rs`: `source_row_count` next to `source_bytes`.
 5. `view.rs`: `View::source_row_count` with a `None` default; implement it in `SqlBatchView`;
-   pass the value into `SqlPartitionSpec` (`sql_partition_spec.rs`); on-demand JIT sets it on
-   the `Partition` returned by `SqlPartitionSpec::write_file` before registration. The daemon
-   path (`SqlPartitionSpec::write`) writes `None`.
+   pass the value into `SqlPartitionSpec` (`sql_partition_spec.rs`), including its callers
+   `SqlPartitionSpec::new` (`process_blocks_view.rs`) and `fetch_sql_partition_spec`
+   (`export_log_view.rs`); on-demand JIT sets it on
+   the `Partition` returned by `SqlPartitionSpec::write_file` before registration.
 6. `on_demand_jit.rs`: `row_count_covers`, `row_count_needs_refresh`, the new `probe_unit`
    (returns `Option<spec>`; used by `resolve_conflict` too), `PROBE_CONCURRENCY` and the
    two-pass loop.
 7. `CHANGELOG.md` (Lakehouse): lakehouse schema v13, no SQL changes, **Minor breaking change**
    clause for the new `Partition` / `PartitionFreshnessRow` fields, `View::source_row_count`,
-   the extra list returned by `validate_view_definition` and taken by `with_on_demand_sources`.
+   the changed `SqlPartitionSpec` constructor and the `SqlPartitionSpec::new` /
+   `fetch_sql_partition_spec` signatures, the extra list returned by `validate_view_definition` and taken by `with_on_demand_sources`.
 8. Docs (below).
 
 ## Files to Modify
@@ -267,6 +264,8 @@ concurrent probes over the same merged file was not measured.
 - `rust/analytics/src/lakehouse/view_registry.rs`
 - `rust/analytics/src/lakehouse/sql_batch_view.rs`
 - `rust/analytics/src/lakehouse/sql_partition_spec.rs`
+- `rust/analytics/src/lakehouse/process_blocks_view.rs`
+- `rust/analytics/src/lakehouse/export_log_view.rs`
 - `rust/analytics/src/lakehouse/on_demand_jit.rs`
 - other `Partition { .. }` construction sites the compiler reports
 - `rust/analytics/tests/on_demand_jit_tests.rs`
@@ -360,3 +359,6 @@ hourly partitions and several query servers, which no unit test or local environ
 3. After the daemon merges an hour, read it twice. Expected: the first read counts once per
    bucket (`row_count_refreshed`, roughly 10–15 s), the second only hits.
 
+## Open Questions
+
+- Should validation set `count_sources` empty (always count) when the count plan scans any provider that is not a `MaterializedView`, or should the static-tables Decision be widened to "scans of anything other than a materialized view are not tracked (accepted)"? `inspect_scan` records only `MaterializedView` providers, so table functions (`list_partitions`, `list_view_sets`, `parse_block`, `deployment_notes`) joined with a lakehouse view yield a non-empty `count_sources` that omits them, and the shortcut could report Covered after they change; the code can't settle which cost is acceptable.
