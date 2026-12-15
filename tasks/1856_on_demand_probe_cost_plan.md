@@ -45,8 +45,8 @@ count. The remaining probes run concurrently, with a bound.
 - `rust/analytics/src/lakehouse/jit_partitions.rs`
   - `PartitionFreshnessRow` (l. 1089) and `fetch_freshness_candidates` (l. 1102) carry the
     columns the probe judges from.
-- `rust/analytics/src/lakehouse/write_partition.rs`: `insert_partition` /
-  `insert_partitions_replacing` write `lakehouse_partitions` rows from `Partition`
+- `rust/analytics/src/lakehouse/write_partition.rs`: `insert_partition_row` (via
+  `insert_partition` / `insert_partitions_replacing`) writes `lakehouse_partitions` rows from `Partition`
   (`partition.rs:8`).
 - `rust/analytics/src/lakehouse/migration.rs`: latest is `upgrade_v11_to_v12` (l. 670);
   `upgrade_v6_to_v7` (`sort_order`) is the precedent for a nullable column on
@@ -103,7 +103,7 @@ discarding them, and returns them with the other two lists. `SqlBatchView` store
 (nullable). Existing rows are `NULL` and fall back to counting until their next refresh. The
 column is not added to `list_partitions()`. No SQL surface change.
 
-- `Partition` gains `source_row_count: Option<i64>`; `insert_partition` writes it. Reads in
+- `Partition` gains `source_row_count: Option<i64>`; `insert_partition_row` writes it. Reads in
   `partition_cache.rs` leave it `None`: only the probe consults it, through
   `PartitionFreshnessRow`.
 - `PartitionFreshnessRow` gains `source_row_count: Option<i64>`, selected by
@@ -115,10 +115,12 @@ column is not added to `list_partitions()`. No SQL surface change.
 Option<i64>`, defaulting to `None`. `SqlBatchView` implements it with the function above over
 `cache.filter_insert_range(range)`. `make_batch_partition_spec` computes the same value from the
 partitions it hands the count session and passes it to `SqlPartitionSpec`, which sets it on the
-`Partition` it writes. Daemon-updated `SqlBatchView` partitions get it too, unused for now.
+`Partition` returned by `SqlPartitionSpec::write_file`; on-demand JIT sets it there before
+registration. The daemon path (`SqlPartitionSpec::write`) writes `None`. The shared `Partition`
+literal in `write_partition_file` (`write_partition.rs`) sets `source_row_count: None`.
 
-Merged partitions (promotion, daemon merges) are written with `None`: the next probe of such a
-unit counts once and records it.
+Merged partitions (promotion, daemon merges) and other specs get `None`: the next probe of such
+a unit counts once and records it.
 
 ### Probe
 
@@ -127,7 +129,7 @@ unit counts once and records it.
 ```text
 src_rows = view.source_row_count(cache, unit.range)
 if row_count_covers(unit, rows, file_schema_hash, src_rows):
-    return (None, Covered)                 // no count query
+    return (None, Covered)                 // no count query; records row_count_covered
 spec = view.make_batch_partition_spec(...)  // runs the count
 probed = spec count
 verdict = judge_unit(unit, rows, ...)
@@ -139,7 +141,7 @@ return (Some(spec), verdict)
 Two pure functions in `on_demand_jit.rs`:
 - `row_count_covers`: `src_rows` is `Some`, the unit has exactly one row, that row's range is
   the unit's range, its `file_schema_hash` is current, and its `source_row_count == src_rows`.
-- `row_count_needs_refresh`: the same single-row, current-schema conditions, the row's count
+- `row_count_needs_refresh`: `src_rows` is `Some`, the same single-row, current-schema conditions, the row's count
   (`hash_to_object_count(source_data_hash)`) equals `probed`, and its `source_row_count` is not
   `src_rows`. Only count equality refreshes: a unit `Covered` by the `FRESHNESS_WINDOW` rule did
   not prove its count holds.
@@ -155,16 +157,20 @@ WHERE view_set_name = $2 AND view_instance_id = $3 AND file_schema_hash = $4
   AND begin_insert_time = $5 AND end_insert_time = $6 AND updated = $7
 ```
 
-on a pooled connection. `updated` is not changed, so caches keyed on it and the locked
-re-check's `rewritten_since` are unaffected. A concurrent rewrite gives the row a new `updated`,
+on a pooled connection. `updated` is not changed, so `rewritten_since` and the
+`FRESHNESS_WINDOW` rule are unaffected. A concurrent rewrite gives the row a new `updated`,
 and the statement touches nothing. A failure (read-only connection, transient error) is logged
 with `warn!` and swallowed: the probe already has its verdict.
 
 `decide_locked` is unchanged: under the lock it compares against the spec's count, and a unit
 that reaches the lock was probed by counting, since a row-count hit is always `Covered`.
 
-Metric: `on_demand_jit{outcome}` gains `row_count_covered`; a refresh is counted as
-`row_count_refreshed`.
+Metric: `on_demand_jit{outcome}` gains `row_count_covered`, recorded on a row-count hit (the
+caller records `covered` only for a count-based cover, i.e. spec `Some`); a refresh is counted as
+`row_count_refreshed`, only when the `UPDATE` succeeds.
+
+`resolve_conflict` (`on_demand_jit.rs`, the second `probe_unit` caller) uses the same probe: a
+row-count hit counts as `conflict_dropped`, and a Stale verdict always carries a spec.
 
 ### Bounded concurrent probes
 
@@ -231,17 +237,20 @@ concurrent probes over the same merged file was not measured.
 1. `migration.rs`: `upgrade_v12_to_v13` adding the column; bump
    `LATEST_LAKEHOUSE_SCHEMA_VERSION`; wire it into `execute_lakehouse_migration`.
 2. `partition.rs`, `write_partition.rs`, `jit_partitions.rs`: add the field to `Partition` and
-   `PartitionFreshnessRow`, write it in `insert_partition`, select it in
-   `fetch_freshness_candidates`, add `refresh_source_row_count`; fix every construction site the
-   compiler reports (`None`).
+   `PartitionFreshnessRow`, add the column and bind in `insert_partition_row`, set
+   `source_row_count: None` in the shared `Partition` literal in `write_partition_file`, select
+   it in `fetch_freshness_candidates`, add `refresh_source_row_count`; fix every construction
+   site the compiler reports (`None`).
 3. `view_definition.rs`, `view_registry.rs`, `sql_batch_view.rs`: collect and store
    `count_sources`.
 4. `on_demand_jit.rs`: `source_row_count` next to `source_bytes`.
 5. `view.rs`: `View::source_row_count` with a `None` default; implement it in `SqlBatchView`;
-   pass the value into `SqlPartitionSpec` and onto the written `Partition`
-   (`sql_partition_spec.rs`).
+   pass the value into `SqlPartitionSpec` (`sql_partition_spec.rs`); on-demand JIT sets it on
+   the `Partition` returned by `SqlPartitionSpec::write_file` before registration. The daemon
+   path (`SqlPartitionSpec::write`) writes `None`.
 6. `on_demand_jit.rs`: `row_count_covers`, `row_count_needs_refresh`, the new `probe_unit`
-   (returns `Option<spec>`), `PROBE_CONCURRENCY` and the two-pass loop.
+   (returns `Option<spec>`; used by `resolve_conflict` too), `PROBE_CONCURRENCY` and the
+   two-pass loop.
 7. `CHANGELOG.md` (Lakehouse): lakehouse schema v13, no SQL changes, **Minor breaking change**
    clause for the new `Partition` / `PartitionFreshnessRow` fields, `View::source_row_count`,
    the extra list returned by `validate_view_definition` and taken by `with_on_demand_sources`.
@@ -260,7 +269,9 @@ concurrent probes over the same merged file was not measured.
 - `rust/analytics/src/lakehouse/sql_partition_spec.rs`
 - `rust/analytics/src/lakehouse/on_demand_jit.rs`
 - other `Partition { .. }` construction sites the compiler reports
-- `rust/analytics/tests/on_demand_jit_tests.rs`, view definition validation tests
+- `rust/analytics/tests/on_demand_jit_tests.rs`
+- `rust/analytics/tests/view_definition_validation_tests.rs` (helper `try_validate_sources`
+  destructures the return tuple and needs a third element)
 - `mkdocs/docs/admin/materialized-views.md`
 - `CHANGELOG.md`
 
@@ -268,12 +279,6 @@ concurrent probes over the same merged file was not measured.
 
 - **Concurrency alone** cuts a repeat read to ~8 s and still pays the full scan on every
   refresh. The recorded row count removes the repeated work; concurrency bounds the cold read.
-- **A hash of the source partition set** (`file_path`, `updated`, `num_rows`, insert range,
-  schema, plus the count SQL): also catches rewrites that keep the row count and count-query
-  redefinitions. Neither is caught by the count check it short-circuits, nor anywhere else in
-  the lakehouse, so it holds the shortcut to a stricter rule than the check itself. It also
-  changes on every merge, including merges within the unit, and an opaque digest cannot be
-  compared by hand against `list_partitions()`.
 - **A separate memo table** (`fingerprint → count`): no read-path `UPDATE` of partition rows,
   but a new table, a retention sweep, and a lookup per probe. The column on the row needs none
   of those: it is read with the freshness rows the probe already fetches and is retired with its
@@ -304,6 +309,7 @@ concurrent probes over the same merged file was not measured.
 - Static tables registered by a `SessionConfigurator` are not counted: a count over a static
   table whose file is replaced in place keeps its old verdict until a count source changes.
   Accepted; count queries over static tables are not a pattern in use.
+- `PROBE_CONCURRENCY = 8`, a tunable to revisit once probe latency is visible in production.
 
 ## Documentation
 
@@ -313,10 +319,15 @@ concurrent probes over the same merged file was not measured.
   replica. After the daemon merges a source hour, the first query over it counts each bucket
   narrower than the hour once more. Redefining a view's count query with an unchanged schema
   does not invalidate this; use `retire_partitions` to force a rebuild, as for the extract query.
+  This replaces the bullet's current "one count query per bucket ... a 7-day query is about 50
+  count queries" sentence rather than extending it.
+- Same file, **Partition sizes** bullet: it says each bucket is checked with `count_src_query`
+  and rewritten only when its count no longer matches. Update it: a single-row bucket whose
+  recorded source row count still matches is covered without running the count.
 
 ## Testing Strategy
 
-Unit tests (no DB), in `tests/on_demand_jit_tests.rs` next to the `source_bytes` tests:
+Unit tests (no DB), in `rust/analytics/tests/on_demand_jit_tests.rs` next to the `source_bytes` tests:
 - `source_row_count`: the sum of `num_rows` of the count-source partitions; changes when a
   source partition is added, removed or has a different `num_rows`; unchanged when source
   partitions within the range are replaced by one merged partition of the same total;
@@ -327,7 +338,8 @@ Unit tests (no DB), in `tests/on_demand_jit_tests.rs` next to the `source_bytes`
   on two rows; refresh only on count equality with a different or missing recorded sum, never
   for a `FRESHNESS_WINDOW`-only cover.
 - `validate_view_definition` returns the count query's scanned views as `count_sources` (extend
-  the existing no-DB validation tests).
+  the existing no-DB validation tests in
+  `rust/analytics/tests/view_definition_validation_tests.rs`).
 
 The migration, the `UPDATE` and the column round trip need a real Postgres; per the project's
 testing rule no live-DB test is added for a new feature. They are covered by the manual steps.
@@ -348,7 +360,3 @@ hourly partitions and several query servers, which no unit test or local environ
 3. After the daemon merges an hour, read it twice. Expected: the first read counts once per
    bucket (`row_count_refreshed`, roughly 10–15 s), the second only hits.
 
-## Open Questions
-
-- `PROBE_CONCURRENCY = 8` is a judgment call, easy to revisit once probe latency is visible in
-  production.
