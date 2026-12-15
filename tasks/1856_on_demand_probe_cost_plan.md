@@ -97,7 +97,7 @@ the live provider.
   schema hash, as `view_instance` resolves it) and the call's `AudienceGuard`. Partition metadata
   has no per-row filter, so the audience rule is `list_partitions`' rather than
   `view_instance`'s: `'global'` is returned only when `global_rows_visible(view_set_name)`, a UUID
-  instance only when it is in `readable_ids` (or authorized), and the result is empty when
+  instance only when it is in `readable_ids`, and the result is empty when
   denied. Probe sessions run as maintenance (`ReadScope::All`) and are unaffected.
 - `begin`/`end` accept RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, so the
   `count` column passes `check_count_query_schema`, and the `{begin}`/`{end}` rule still holds.
@@ -231,7 +231,8 @@ buckets, refreshed every 60 s:
    loop, the promotion counts.
 4. `jit_promotion.rs`, `merge.rs`, `batch_update.rs`: `PromotionTarget::source_count`, the
    `create_merged_partition` parameter.
-5. `CHANGELOG.md` (Unreleased): the new table function; per-row freshness and promotion counts
+5. `CHANGELOG.md` (Unreleased): the SQL change is additive: new `view_partitions_for_insert_range`
+   table function; per-row freshness and promotion counts
    for non-additive counts; concurrent probes; **Minor breaking change** clause for
    `QueryPartitionProvider::fetch_insert_range`, `UnitVerdict::CoveredPerRow`,
    `PromotionTarget::source_count` and the `create_merged_partition` signature.
@@ -251,6 +252,7 @@ buckets, refreshed every 60 s:
 - `rust/analytics/tests/on_demand_jit_tests.rs`
 - `mkdocs/docs/admin/materialized-views.md`
 - `mkdocs/docs/admin/efficient-views.md`
+- `mkdocs/docs/admin/functions-reference.md`
 - `mkdocs/docs/query-guide/functions-reference.md`
 - `CHANGELOG.md`
 
@@ -285,6 +287,8 @@ buckets, refreshed every 60 s:
 - `ProcessBlocksView` keeps its infinite byte cap. The per-row check applies to it as to any
   view, so lowering that cap is possible later.
 - `PROBE_CONCURRENCY = 8`, a tunable to revisit once probe latency is visible in production.
+- `update_group` validation does not resolve the view set a partition count names; ordering it
+  below the counting view is a documented author obligation.
 
 ## Documentation
 
@@ -300,19 +304,24 @@ buckets, refreshed every 60 s:
     read after the daemon merges a source hour rewrites each bucket narrower than the hour once;
     switching an existing view to it rewrites each bucket once. A daemon-updated view may use
     it too; where a source partition straddles its partitions, the daemon rebuilds the range
-    instead of merging it.
+    instead of merging it. The view set a partition count names must sit in a lower
+    `update_group` than a daemon-updated view that counts it (author obligation, like the
+    existing count-source rule); validation does not check it.
   - `count_src_query` row of the Options table (l. 67): it currently says a daemon-updated view
     must count a raw, insert_time-bearing source table (never the view's own extract source) and
     an on-demand view counts the table its extract reads; allow a partition count through
-    `view_partitions_for_insert_range`, for daemon-updated views too.
+    `view_partitions_for_insert_range`, for daemon-updated views too. Also reword the opening
+    "Counts the underlying source rows…" to "Counts the underlying source rows or source
+    partitions…".
   - The bullet at l. 146 ("counts the rows of the tables the extract reads, not blocks"): reword
     its heading so it allows a partition count.
 - `mkdocs/docs/admin/efficient-views.md`: recommend the partition count for on-demand views over
   dense sources; l. 83 ("A daemon-updated view counts blocks...; an on-demand view counts the
   table its extract reads") must allow a partition count through
   `view_partitions_for_insert_range`, including for daemon-updated views.
-- `mkdocs/docs/query-guide/functions-reference.md`: the new table function, next to
-  `list_partitions`.
+- `mkdocs/docs/admin/functions-reference.md`: the new table function, next to the full
+  `list_partitions` entry (l. 48); `mkdocs/docs/query-guide/functions-reference.md`: a stub link
+  to it, as `list_partitions` has.
 
 ## Testing Strategy
 
@@ -321,10 +330,8 @@ Unit tests (no DB):
   - `needs_per_row_check`: true for two or more tiling current rows whose sum exceeds the
     probe; false when the sum equals or is below it, on a hole, an outdated schema, or a single
     row.
-  - the per-row verdict: `CoveredPerRow` when every row matches its own count, `Stale` on one
-    mismatching row.
-  - `promotion_targets`: `source_count` is `None` on every target; a `CoveredPerRow` unit is
-    promoted like a `Covered` one.
+  - `promotion_targets` (via the `targets_for` helper, next to `promotion_targets_eligibility`):
+    a `CoveredPerRow` unit is promoted like a `Covered` one.
 - `PartitionCache::fetch_insert_range`: overlap by insert time, view/instance/schema filtering,
   straddling partitions included whole.
 - The table function over a `PartitionCache` session: rows and `SUM(num_rows)` for a range;
@@ -344,8 +351,3 @@ rule no live-DB test is added for a new feature. It is covered by the manual ste
 3. On a test environment with merged hourly partitions, read the last hour of an on-demand view
    over `measures` with a partition count, repeatedly. Expected: a few seconds per read, one
    slower read after each hourly merge, and `covered_per_row` for units over the byte cap.
-
-## Open Questions
-
-- Should update_group validation resolve the view set named by a count's `view_partitions_for_insert_range('X', ...)` literal and include it in `max_group`, or is it documented as an author obligation? Validation only collects sources from `MaterializedView` table scans (`view_definition.rs:400-416`), so a daemon-updated view counting a view set in the same or later group that its extract doesn't read would count an incomplete snapshot and rebuild every pass at the newest edge; the code can't settle a choice between a new validation mechanism and a documented risk.
-- The planned no-DB per-row verdict test (Testing Strategy) can't be written as is: the per-row loop lives in private async `probe_unit`, which needs a `LakehouseContext` and a real `make_batch_partition_spec`, and the only fake `View` (`session_range_tests.rs:75`) leaves it `unimplemented!`. Apply the fix of extracting a pure function in `on_demand_jit.rs` (unit rows and per-row counts in, verdict out, called by `probe_unit`) and targeting the test at it, or drop that test bullet?
