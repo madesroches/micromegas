@@ -98,7 +98,10 @@ the live provider.
   has no per-row filter, so the audience rule is `list_partitions`' rather than
   `view_instance`'s: `'global'` is returned only when `global_rows_visible(view_set_name)`, a UUID
   instance only when it is in `readable_ids`, and the result is empty when
-  denied. Probe sessions run as maintenance (`ReadScope::All`) and are unaffected.
+  denied. Probe sessions run as maintenance (`ReadScope::All`) and are unaffected. Follow
+  `list_partitions`: `IdKind::ProcessOrStream`, the (async) guard and provider calls in
+  `TableProvider::scan`, and an empty result for an instance id that is neither a UUID nor
+  `'global'`.
 - `begin`/`end` accept RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, so the
   `count` column passes `check_count_query_schema`, and the `{begin}`/`{end}` rule still holds.
 - `QueryPartitionProvider` gains `fetch_insert_range(view_set_name, view_instance_id,
@@ -151,7 +154,7 @@ if verdict == Stale && needs_per_row_check(unit, rows, schema, probed):
 return (spec, verdict)
 ```
 
-`needs_per_row_check`, a pure function in `on_demand_jit.rs`: the unit has at least two rows,
+`needs_per_row_check`, a `pub` pure function in `on_demand_jit.rs`: the unit has at least two rows,
 all under the current file schema, they tile `unit.range` (`tiles`), and their summed recorded
 count exceeds `probed`. A unit with a hole is stale, so it is rewritten once; on-demand writes
 cover their whole bucket, so steady-state units tile.
@@ -171,12 +174,14 @@ place of `covered`; `resolve_conflict` records `conflict_dropped` for either cov
 `Some(n)` is written as the merged partition's `source_data_hash`, `None` keeps the sum of the
 inputs. `batch_update.rs` and process JIT promotion pass `None`.
 
-`promotion_targets` leaves it `None`; `update_on_demand_view` fills it afterwards for each target
+`promotion_candidates` (`jit_promotion.rs`) and `split_promotion` (`on_demand_jit.rs`) leave it
+`None`; `update_on_demand_view` fills it afterwards for each target
 whose bucket lies inside a `CoveredPerRow` unit's range (each target lies inside exactly one
 unit, since `split_promotion` recurses only within `unit.range`), with the count over the hull of
 the target's inputs (the range `promote_one` merges), from `make_batch_partition_spec` over the
 snapshot. A unit covered by `Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
-rows inside a child bucket is that child's count too, and `None` stays exact. Without the count,
+rows inside a child bucket is that child's count too, and `None` stays exact. `promote_one`
+passes `target.source_count` to `create_merged_partition`. Without the count,
 a merge of a `CoveredPerRow` unit would record an inflated sum and be rewritten on the next
 probe, undoing the merge.
 
@@ -226,11 +231,11 @@ buckets, refreshed every 60 s:
    implementations; the two test providers.
 2. `view_partitions_table_function.rs` (new), `lakehouse/mod.rs`, `query.rs`: the table function
    and its registration.
-3. `on_demand_jit.rs`: `UnitVerdict::CoveredPerRow`, `needs_per_row_check` and the per-row
+3. `jit_promotion.rs`, `merge.rs`, `batch_update.rs`: `PromotionTarget::source_count`, the
+   `create_merged_partition` parameter, `promote_one` forwarding it.
+4. `on_demand_jit.rs`: `UnitVerdict::CoveredPerRow`, `needs_per_row_check` and the per-row
    check in `probe_unit`, the `covered_per_row` outcome, `PROBE_CONCURRENCY` and the two-pass
    loop, the promotion counts.
-4. `jit_promotion.rs`, `merge.rs`, `batch_update.rs`: `PromotionTarget::source_count`, the
-   `create_merged_partition` parameter.
 5. `CHANGELOG.md` (Unreleased): the SQL change is additive: new `view_partitions_for_insert_range`
    table function; per-row freshness and promotion counts
    for non-additive counts; concurrent probes; **Minor breaking change** clause for
@@ -252,6 +257,7 @@ buckets, refreshed every 60 s:
 - `rust/analytics/tests/on_demand_jit_tests.rs`
 - `mkdocs/docs/admin/materialized-views.md`
 - `mkdocs/docs/admin/efficient-views.md`
+- `mkdocs/docs/admin/authorization.md`
 - `mkdocs/docs/admin/functions-reference.md`
 - `mkdocs/docs/query-guide/functions-reference.md`
 - `CHANGELOG.md`
@@ -286,6 +292,9 @@ buckets, refreshed every 60 s:
   promotion act on `Σ` against the fresh count.
 - `ProcessBlocksView` keeps its infinite byte cap. The per-row check applies to it as to any
   view, so lowering that cap is possible later.
+- A partition count names a daemon-updated or built-in view set, never an on-demand one: the
+  latter is never refreshed by `snapshot_sources` and its partitions are reshaped per query rung,
+  so the downstream would keep rewriting; an author obligation like the `update_group` one.
 - `PROBE_CONCURRENCY = 8`, a tunable to revisit once probe latency is visible in production.
 - `update_group` validation does not resolve the view set a partition count names; ordering it
   below the counting view is a documented author obligation.
@@ -305,8 +314,8 @@ buckets, refreshed every 60 s:
     switching an existing view to it rewrites each bucket once. A daemon-updated view may use
     it too; where a source partition straddles its partitions, the daemon rebuilds the range
     instead of merging it. The view set a partition count names must sit in a lower
-    `update_group` than a daemon-updated view that counts it (author obligation, like the
-    existing count-source rule); validation does not check it.
+    `update_group` than a daemon-updated view that counts it, and must not be an on-demand view
+    (author obligations, like the existing count-source rule); validation checks neither.
   - `count_src_query` row of the Options table (l. 67): it currently says a daemon-updated view
     must count a raw, insert_time-bearing source table (never the view's own extract source) and
     an on-demand view counts the table its extract reads; allow a partition count through
@@ -319,6 +328,9 @@ buckets, refreshed every 60 s:
   dense sources; l. 83 ("A daemon-updated view counts blocks...; an on-demand view counts the
   table its extract reads") must allow a partition count through
   `view_partitions_for_insert_range`, including for daemon-updated views.
+- `mkdocs/docs/admin/authorization.md` (l. 199-218): add `view_partitions_for_insert_range` to
+  the call-level `AudienceGuard` function list and fix the count ("five arg-addressed
+  functions"); note it follows `list_partitions`' `'global'` rule.
 - `mkdocs/docs/admin/functions-reference.md`: the new table function, next to the full
   `list_partitions` entry (l. 48); `mkdocs/docs/query-guide/functions-reference.md`: a stub link
   to it, as `list_partitions` has.
