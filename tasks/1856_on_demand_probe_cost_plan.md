@@ -94,7 +94,9 @@ the live provider.
 
 - New file `view_partitions_table_function.rs`, registered in `register_lakehouse_functions`
   next to `view_instance`, with `part_provider`, `view_factory` (for the instance's current file
-  schema hash, as `view_instance` resolves it) and the call's `AudienceGuard`. Partition metadata
+  schema hash: `view_factory.get_global_view(name)` when the id is `'global'`, which also covers
+  DDL and daemon-updated SQL view sets and the built-in globals, and `make_view` otherwise, after
+  the id-kind check) and the call's `AudienceGuard`. Partition metadata
   has no per-row filter, so the audience rule is `list_partitions`' rather than
   `view_instance`'s: `'global'` is returned only when `global_rows_visible(view_set_name)`, a UUID
   instance only when it is in `readable_ids`, and the result is empty when
@@ -104,7 +106,7 @@ the live provider.
   `list_partitions`: `IdKind::ProcessOrStream`, the (async) guard and provider calls in
   `TableProvider::scan`, and an empty result for an instance id that is neither a UUID nor
   `'global'`.
-- `begin`/`end` accept RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, and `COALESCE(..., 0)` keeps
+- `begin`/`end` are parsed with `crate::dfext::expressions::exp_to_timestamp`, which accepts RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, and `COALESCE(..., 0)` keeps
   an empty range at 0 (a bare `SUM` is NULL there and `fetch_sql_partition_spec` reads the value
   without a null check), so the `count` column passes `check_count_query_schema`, and the `{begin}`/`{end}` rule still holds.
 - `QueryPartitionProvider` gains `fetch_insert_range(view_set_name, view_instance_id,
@@ -233,7 +235,9 @@ buckets, refreshed every 60 s:
 1. `partition_cache.rs`: `QueryPartitionProvider::fetch_insert_range` and its three
    implementations; the two test providers.
 2. `view_partitions_table_function.rs` (new), `lakehouse/mod.rs`, `query.rs`: the table function
-   and its registration.
+   and its registration; update the `query.rs` comment (l. 152-154) listing the functions that
+   share the call-level guard and the `audience_guard.rs` module doc ("arg-addressed guards for
+   five entry points"), the new function being `list_partitions`-style.
 3. `jit_promotion.rs`, `merge.rs`, `batch_update.rs`: `PromotionTarget::source_count`, the
    `create_merged_partition` parameter, `promote_one` forwarding it.
 4. `on_demand_jit.rs`: `UnitVerdict::CoveredPerRow`, `needs_per_row_check` and the per-row
@@ -252,6 +256,7 @@ buckets, refreshed every 60 s:
 - `rust/analytics/src/lakehouse/view_partitions_table_function.rs` (new)
 - `rust/analytics/src/lakehouse/mod.rs`
 - `rust/analytics/src/lakehouse/query.rs`
+- `rust/analytics/src/lakehouse/audience_guard.rs`
 - `rust/analytics/src/lakehouse/on_demand_jit.rs`
 - `rust/analytics/src/lakehouse/jit_promotion.rs`
 - `rust/analytics/src/lakehouse/merge.rs`
@@ -320,6 +325,9 @@ buckets, refreshed every 60 s:
     instead of merging it. The view set a partition count names must sit in a lower
     `update_group` than a daemon-updated view that counts it, and must not be an on-demand view
     (author obligations, like the existing count-source rule); validation checks neither.
+  - "Author obligations (not enforced, but easy to get wrong)" section (l. 239): add both
+    obligations as bullets (the named view set in a lower `update_group`; never an on-demand
+    view).
   - `count_src_query` row of the Options table (l. 67): it currently says a daemon-updated view
     must count a raw, insert_time-bearing source table (never the view's own extract source) and
     an on-demand view counts the table its extract reads; allow a partition count through
@@ -333,8 +341,8 @@ buckets, refreshed every 60 s:
   table its extract reads") must allow a partition count through
   `view_partitions_for_insert_range`, including for daemon-updated views.
 - `mkdocs/docs/admin/authorization.md` (l. 199-218): add `view_partitions_for_insert_range` to
-  the call-level `AudienceGuard` function list and fix the count ("five arg-addressed
-  functions"); note it follows `list_partitions`' `'global'` rule.
+  the `list_partitions` sentence (rows silently omitted, same `'global'` rule); leave the "five
+  arg-addressed functions" list and count unchanged.
 - `mkdocs/docs/admin/functions-reference.md`: the new table function, next to the full
   `list_partitions` entry (l. 48); `mkdocs/docs/query-guide/functions-reference.md`: a stub link
   to it, as `list_partitions` has.
