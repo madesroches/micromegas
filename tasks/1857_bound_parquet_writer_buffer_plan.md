@@ -66,43 +66,42 @@ pub fn parse_row_group_flush_bytes(raw: Result<String, std::env::VarError>) -> u
 pub fn row_group_flush_bytes() -> usize;
 ```
 
-An invalid value warns and falls back to the default, following `MICROMEGAS_METADATA_CACHE_MB`. It
-is read lazily on the write path, not at startup, so failing hard there would break every
-partition write rather than stop a role at boot.
+An invalid value warns and falls back to the default, following `MICROMEGAS_METADATA_CACHE_MB`.
 
 `write_rows_and_track_times` gains a `flush_threshold_bytes: usize` parameter. `write_partition_file`
-passes `row_group_flush_bytes()`, and tests pass small values. Taking a parameter, rather than
-reading the env inside the function, lets tests exercise the flush logic without env races, and
-the compiler then lists every call site that has to change.
+passes `row_group_flush_bytes()`, and tests pass small values.
 
 ### Slicing
 
-The slice budget is `max(flush_threshold_bytes / 8, 1)`: 12.5 MiB at the default. With a single
-knob there is no second setting to get out of step with the first. Since the flush check runs
+The slice budget is `max(flush_threshold_bytes / 8, 1)`: 12.5 MiB at the default. Since the flush check runs
 after each slice, a row group can exceed the threshold by at most one slice (about 12.5%), plus
 one row when a single row is larger than the budget.
 
-New private helpers in `write_partition.rs`:
+New helpers in `write_partition.rs`, `pub` as test seams so the integration tests in `tests/` can
+import them (as `parse_max_temp_directory_mb` is):
 
 ```rust
 /// Estimated uncompressed bytes per row, summed over all columns.
-fn estimate_row_sizes(batch: &RecordBatch) -> Vec<usize>;
+pub fn estimate_row_sizes(batch: &RecordBatch) -> Vec<usize>;
 
 /// Contiguous (offset, len) ranges whose estimated size stays ≤ budget;
 /// a single row over the budget gets its own range. Empty batch → no ranges.
-fn slice_ranges(row_sizes: &[usize], budget: usize) -> Vec<(usize, usize)>;
+pub fn slice_ranges(row_sizes: &[usize], budget: usize) -> Vec<(usize, usize)>;
 ```
 
 Per-column estimate in `estimate_row_sizes`, matched on `DataType`:
 - Fixed width (`DataType::primitive_width()` is `Some(w)`): `w` per row. `Boolean`: 1.
+- `FixedSizeBinary(n)`: `n` per row.
 - `Utf8` / `Binary`: `offsets[i+1] - offsets[i]` from `as_string::<i32>()` / `as_binary::<i32>()`
   value offsets. `LargeUtf8` / `LargeBinary`: the same with `i64`.
 - `Utf8View` / `BinaryView`: the view's length (`views()[i] as u32`) per row.
 - `Dictionary(K, V)` where `V` is one of the string/binary types above: key width plus the length
   of the referenced value. This is an upper bound. Parquet dictionary-encodes small value sets,
   but it falls back to plain encoding when the dictionary page overflows, and in that case the
-  per-row value is what lands in the row group. Overcounting only produces more, smaller slices,
-  which is harmless.
+  per-row value is what lands in the row group. Null keys are skipped (those rows charge only the
+  key width), and an empty values array charges only the key width. Do not call
+  `normalized_keys()` unconditionally: it panics when `values().len() == 0`, and indexing values
+  with the raw key of a null row can be out of bounds.
 - Anything else (`List`, `Struct`, `Map`, other dictionary values, ...): spread the array's
   `get_array_memory_size()` evenly over its rows. This is coarse, but no current view puts large
   data in nested columns. If one ever does, it can get a precise arm, as `Utf8` gets here.
@@ -110,9 +109,8 @@ Per-column estimate in `estimate_row_sizes`, matched on `DataType`:
   overestimated; that only produces smaller slices, costing speed, not correctness.
 
 The slices are measured in raw Arrow bytes, but the flush check measures encoded size, which is
-usually smaller after LZ4 and dictionary encoding. That means a slice's real contribution to the
-row group is usually below its estimate, so the bound is conservative for incompressible and
-compressible data alike. The row group's uncompressed size is not bounded by the threshold.
+usually smaller after LZ4 and dictionary encoding. The bound is approximate (plain-encoded byte
+arrays add ~4 bytes per value), with any overshoot still on the scale of one slice. The row group's uncompressed size is not bounded by the threshold.
 
 ### Write loop
 
@@ -169,6 +167,12 @@ is not set (see Trade-offs).
 ## Decisions
 
 - Default flush threshold stays 100 MB, but configurable via env var (user request).
+- The env value is cached in a `OnceLock`: it is read on every partition write, and caching avoids
+  repeated env lookups and repeated warnings.
+- A value of 0 maps to the default, because a 0-byte threshold would flush after every slice.
+- Invalid env value warns and falls back to the default (it is read lazily on the write path, so
+  failing hard would break every write).
+- The threshold is passed as a parameter so tests avoid env races.
 
 ## Documentation
 
@@ -194,16 +198,17 @@ object store already used in `write_partition_tests.rs`.
 - `estimate_row_sizes`: a `Utf8` column with rows of known lengths plus an `Int64` column gives
   exactly `len + 8` per row. A sliced input array (non-zero offset) is measured correctly. A
   dictionary column counts the referenced value length. A `List` column falls back to the even
-  spread.
+  spread. An all-null dictionary column does not panic and charges the key width per row.
 - `slice_ranges`: an empty input gives no ranges. All-small rows give contiguous ranges that cover
   every row exactly once and stay ≤ budget. A single oversized row gets its own range, with
   neighbors split around it. The total row count is preserved.
 - **Regression for the issue**: call `write_rows_and_track_times` with a small threshold (e.g.
-  1 MiB) and one row set of a few hundred rows, with a cluster of ~256 KiB `Utf8` values in the
-  middle. Close the writer and read the parquet metadata. Assert that there are multiple row
+  1 MiB) and one row set of a few hundred rows, with a cluster of 8-16 distinct ~256 KiB `Utf8` values in the
+  middle (well over the 1 MiB threshold in total). The test uses the existing
+  `make_arrow_writer_with_schema` helper's default (uncompressed) writer properties. Close the writer and read the parquet metadata. Assert that there are multiple row
   groups and that each row group's compressed size (`rg.compressed_size()`) is ≤ threshold +
   budget + the largest row. Build the large `msg` values from distinct, incompressible bytes
-  (e.g. seeded pseudo-random alphanumerics), not repeated characters, so LZ4 and dictionary
+  (e.g. seeded pseudo-random alphanumerics), not repeated characters, so dictionary
   encoding cannot shrink them. Under the old code the whole batch lands in one row group of
   several MiB, so this test fails without the fix.
 - Row integrity: the same test reads back the file and checks the row count and the order of
