@@ -314,10 +314,12 @@ impl FlightSqlServerBuilder {
         if warn_on_shadowed_env {
             settings.warn_on_shadowed_env().await;
         }
-        let lakehouse = lakehouse.with_datafusion_config(Arc::new(SettingsDataFusionConfig::new(
-            settings.clone(),
-            ServiceRole::Query,
-        )));
+        let lakehouse = lakehouse
+            .with_datafusion_config(Arc::new(SettingsDataFusionConfig::new(
+                settings.clone(),
+                ServiceRole::Query,
+            )))
+            .with_partition_write_config(settings.clone());
 
         let session_configurator: Arc<dyn SessionConfigurator> =
             if let Some(cfg) = self.session_configurator {

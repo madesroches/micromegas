@@ -3,12 +3,13 @@
 //! tests that read process env are `#[serial]` and restore it through `EnvGuard`.
 
 use micromegas::settings::{
-    DbOverrides, EnvFallbacks, SETTINGS, SelfServiceSettings, ServiceRole,
+    DbOverrides, EnvFallbacks, SETTINGS, SelfServiceSettings, ServiceRole, SettingKind,
     SettingsDataFusionConfig, SettingsSource, find_spec, parse_tag_horizons, shadowed,
 };
 use micromegas_analytics::delete::RetentionHorizon;
 use micromegas_analytics::lakehouse::datafusion_config::DataFusionConfigSource;
 use micromegas_analytics::lakehouse::read_scope::IsolationConfig;
+use micromegas_analytics::lakehouse::write_partition::PartitionWriteConfigSource;
 use micromegas_tracing::levels::{LevelFilter, set_max_level};
 use micromegas_tracing::test_utils::{collect_logs, init_in_memory_tracing};
 use serde_json::{Value, json};
@@ -34,6 +35,7 @@ fn env_with(views: &[&str], self_service: SelfServiceSettings) -> EnvFallbacks {
         }),
         self_service,
         retention_days: 90,
+        parquet_row_group_flush_mb: 100,
     }
 }
 
@@ -187,8 +189,11 @@ fn every_registered_key_parses_into_its_field() {
             "retention_by_stream_tag",
             json!({"audit": "forever", "debug": 3}),
         ),
+        ("parquet_row_group_flush_mb", json!(64)),
     ]))
     .expect("parse");
+    assert_eq!(parsed.parquet_row_group_flush_mb, Some(64));
+    assert!(parsed.stored_keys().contains(&"parquet_row_group_flush_mb"));
     assert_eq!(parsed.retention_days, Some(30));
     assert_eq!(
         parsed.retention_by_stream_tag,
@@ -359,6 +364,10 @@ fn env_fallbacks_default_to_the_registry_defaults() {
     for (key, applied) in [
         ("public_view_sets", json!(env.isolation.public_view_sets)),
         ("retention_days", json!(env.retention_days)),
+        (
+            "parquet_row_group_flush_mb",
+            json!(env.parquet_row_group_flush_mb),
+        ),
         ("self_service_mint", json!(env.self_service.mint_enabled)),
         (
             "self_service_max_claims_per_caller",
@@ -391,6 +400,7 @@ fn env_fallbacks_read_every_variable() {
             "MICROMEGAS_SELF_SERVICE_MAX_GRANTS_PER_CALLER",
             "not-a-number",
         ),
+        ("MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB", "64"),
     ]);
     let env = EnvFallbacks::from_env().expect("from_env");
     assert_eq!(
@@ -402,6 +412,7 @@ fn env_fallbacks_read_every_variable() {
     assert_eq!(env.self_service.max_keys_per_caller, 2);
     // An unparseable count warns and falls back to the default.
     assert_eq!(env.self_service.max_grants_per_caller, 50);
+    assert_eq!(env.parquet_row_group_flush_mb, 64);
 }
 
 #[test]
@@ -410,6 +421,80 @@ fn env_fallbacks_fail_fast_on_a_malformed_public_view_sets() {
     let _guard = EnvGuard::set(&[("MICROMEGAS_PUBLIC_VIEW_SETS", r#"["log_stats"]"#)]);
     let err = EnvFallbacks::from_env().expect_err("malformed value must be rejected");
     assert!(err.to_string().contains("MICROMEGAS_PUBLIC_VIEW_SETS"));
+}
+
+// ---------------------------------------------------------------------------
+// Parquet row-group flush threshold
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parquet_row_group_flush_mb_is_a_count_with_an_env_fallback() {
+    let s = spec("parquet_row_group_flush_mb");
+    assert_eq!(s.kind, SettingKind::Count);
+    assert_eq!(s.env_var, Some("MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB"));
+    assert_eq!(s.default, "100");
+    assert!(s.validate(&json!(0)).is_ok());
+    assert!(s.validate(&json!(-1)).is_err());
+    assert!(DbOverrides::from_rows(rows(&[("parquet_row_group_flush_mb", json!("64"))])).is_err());
+}
+
+fn flush_source(env_mb: u64, stored_mb: Option<u64>) -> SettingsSource {
+    let env = EnvFallbacks {
+        parquet_row_group_flush_mb: env_mb,
+        ..env_with(&[], SelfServiceSettings::default())
+    };
+    SettingsSource::with_overrides(
+        env,
+        DbOverrides {
+            parquet_row_group_flush_mb: stored_mb,
+            ..DbOverrides::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn parquet_row_group_flush_mb_resolves_db_then_env_then_default() {
+    let resolve = |source: SettingsSource| async move {
+        source.parquet_row_group_flush_mb().await.expect("resolve")
+    };
+    assert_eq!(resolve(flush_source(64, Some(16))).await, 16);
+    assert_eq!(resolve(flush_source(64, None)).await, 64);
+    assert_eq!(resolve(flush_source(100, None)).await, 100);
+    // A 0 would flush after every slice, so it means the default wherever it comes from.
+    assert_eq!(resolve(flush_source(64, Some(0))).await, 100);
+    assert_eq!(resolve(flush_source(0, None)).await, 100);
+}
+
+#[tokio::test]
+async fn settings_source_serves_the_flush_threshold_in_bytes() {
+    assert_eq!(
+        flush_source(100, Some(16))
+            .row_group_flush_bytes()
+            .await
+            .expect("resolve"),
+        16 * 1024 * 1024
+    );
+    assert_eq!(
+        flush_source(0, None)
+            .row_group_flush_bytes()
+            .await
+            .expect("resolve"),
+        100 * 1024 * 1024
+    );
+}
+
+#[tokio::test]
+async fn row_group_flush_bytes_errors_when_the_store_is_unreachable() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(50))
+        .connect_lazy("postgres://user:pass@127.0.0.1:1/db")
+        .expect("connect_lazy should not touch the network");
+    let settings = SettingsSource::new(
+        env_with(&[], SelfServiceSettings::default()),
+        pool,
+        std::time::Duration::from_secs(60),
+    );
+    assert!(settings.row_group_flush_bytes().await.is_err());
 }
 
 // ---------------------------------------------------------------------------

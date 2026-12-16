@@ -207,8 +207,9 @@ async fn materialize_partition(
 
     match strategy {
         PartitionCreationStrategy::CreateFromSource => {
+            let flush_threshold_bytes = lakehouse.row_group_flush_bytes().await?;
             partition_spec
-                .write(lakehouse.lake().clone(), logger)
+                .write(lakehouse.lake().clone(), logger, flush_threshold_bytes)
                 .await
                 .with_context(|| "writing partition")?;
         }
@@ -354,8 +355,9 @@ async fn regenerate_partition(
         )
         .await
         .with_context(|| "make_batch_partition_spec")?;
+    let flush_threshold_bytes = lakehouse.row_group_flush_bytes().await?;
     partition_spec
-        .write(lakehouse.lake().clone(), logger)
+        .write(lakehouse.lake().clone(), logger, flush_threshold_bytes)
         .await
         .with_context(|| "writing partition")
 }

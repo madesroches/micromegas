@@ -636,6 +636,7 @@ async fn write_stale_unit(
 ) -> Result<Vec<Partition>> {
     let lake = lakehouse.lake();
     let logger: Arc<dyn crate::response_writer::Logger> = Arc::new(ResponseWriter::new(None));
+    let flush_threshold_bytes = lakehouse.row_group_flush_bytes().await?;
     let over_cap = |range: TimeRange| {
         let nb_bytes = bytes(range);
         if nb_bytes > cap {
@@ -650,7 +651,9 @@ async fn write_stale_unit(
     };
     match plan {
         StaleUnitPlan::WriteWhole => {
-            let partition = whole.write_file(lake.clone(), logger).await?;
+            let partition = whole
+                .write_file(lake.clone(), logger, flush_threshold_bytes)
+                .await?;
             over_cap(unit.range);
             Ok(vec![partition])
         }
@@ -662,7 +665,8 @@ async fn write_stale_unit(
                         .make_batch_partition_spec(lakehouse.clone(), cache.clone(), leaf.range)
                         .await
                         .with_context(|| "make_batch_partition_spec")?;
-                    spec.write_file(lake.clone(), logger.clone()).await
+                    spec.write_file(lake.clone(), logger.clone(), flush_threshold_bytes)
+                        .await
                 }
                 .await;
                 match result {

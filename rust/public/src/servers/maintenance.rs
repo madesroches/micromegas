@@ -556,10 +556,12 @@ where
 
     // Wrapped before `lakehouse` is cloned into the cron tasks so every materialization and
     // merge session applies the maintenance overrides.
-    let lakehouse = lakehouse.with_datafusion_config(Arc::new(SettingsDataFusionConfig::new(
-        settings.clone(),
-        ServiceRole::Maintenance,
-    )));
+    let lakehouse = lakehouse
+        .with_datafusion_config(Arc::new(SettingsDataFusionConfig::new(
+            settings.clone(),
+            ServiceRole::Maintenance,
+        )))
+        .with_partition_write_config(settings.clone());
 
     // Loaded once, synchronously, before the cron tasks are spawned -- failing startup on error,
     // the way `migrate_lakehouse` already does -- so the daemon never materializes with a

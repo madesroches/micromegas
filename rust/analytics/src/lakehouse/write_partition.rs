@@ -4,7 +4,10 @@ use crate::{
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use datafusion::{
-    arrow::{array::RecordBatch, datatypes::Schema},
+    arrow::{
+        array::{Array, ArrayRef, AsArray, RecordBatch},
+        datatypes::{DataType, Schema},
+    },
     parquet::{
         arrow::AsyncArrowWriter,
         basic::Compression,
@@ -1020,6 +1023,138 @@ fn check_non_nullable_columns(batch: &RecordBatch, file_schema: &Schema, desc: &
     Ok(())
 }
 
+/// Default size, in MiB, at which the parquet writer flushes the in-progress row group.
+pub const DEFAULT_ROW_GROUP_FLUSH_MB: usize = 100;
+
+/// Resolves the parquet row-group flush threshold for the partitions a `LakehouseContext` writes.
+#[async_trait::async_trait]
+pub trait PartitionWriteConfigSource: Send + Sync + std::fmt::Debug {
+    /// Size in bytes at which the in-progress row group is flushed; never 0.
+    async fn row_group_flush_bytes(&self) -> Result<usize>;
+}
+
+/// The source of a `LakehouseContext` nobody configured: [`DEFAULT_ROW_GROUP_FLUSH_MB`].
+#[derive(Debug)]
+pub struct DefaultPartitionWriteConfig;
+
+#[async_trait::async_trait]
+impl PartitionWriteConfigSource for DefaultPartitionWriteConfig {
+    async fn row_group_flush_bytes(&self) -> Result<usize> {
+        Ok(DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024)
+    }
+}
+
+/// Per-row byte length of a string/binary array, or `None` for any other type.
+fn var_len_sizes(array: &dyn Array) -> Option<Vec<usize>> {
+    let n = array.len();
+    match array.data_type() {
+        DataType::Utf8 => {
+            let a = array.as_string::<i32>();
+            Some((0..n).map(|i| a.value_length(i) as usize).collect())
+        }
+        DataType::LargeUtf8 => {
+            let a = array.as_string::<i64>();
+            Some((0..n).map(|i| a.value_length(i) as usize).collect())
+        }
+        DataType::Binary => {
+            let a = array.as_binary::<i32>();
+            Some((0..n).map(|i| a.value_length(i) as usize).collect())
+        }
+        DataType::LargeBinary => {
+            let a = array.as_binary::<i64>();
+            Some((0..n).map(|i| a.value_length(i) as usize).collect())
+        }
+        DataType::Utf8View => {
+            let a = array.as_string_view();
+            Some(a.views().iter().map(|v| (*v as u32) as usize).collect())
+        }
+        DataType::BinaryView => {
+            let a = array.as_binary_view();
+            Some(a.views().iter().map(|v| (*v as u32) as usize).collect())
+        }
+        _ => None,
+    }
+}
+
+fn add_column_sizes(column: &ArrayRef, sizes: &mut [usize]) {
+    let n = column.len();
+    if n == 0 {
+        return;
+    }
+    let data_type = column.data_type();
+    if let Some(w) = data_type.primitive_width() {
+        sizes.iter_mut().for_each(|s| *s += w);
+        return;
+    }
+    match data_type {
+        DataType::Boolean => sizes.iter_mut().for_each(|s| *s += 1),
+        DataType::FixedSizeBinary(w) => sizes.iter_mut().for_each(|s| *s += *w as usize),
+        DataType::Dictionary(key_type, _) => {
+            let key_width = key_type.primitive_width().unwrap_or(0);
+            let dict = column.as_any_dictionary();
+            if dict.values().is_empty() {
+                sizes.iter_mut().for_each(|s| *s += key_width);
+                return;
+            }
+            match var_len_sizes(dict.values().as_ref()) {
+                Some(lens) => {
+                    let keys = dict.normalized_keys();
+                    for (i, s) in sizes.iter_mut().enumerate() {
+                        *s += key_width;
+                        // A null row's raw key can be out of bounds for the values array.
+                        if dict.keys().is_valid(i) {
+                            *s += lens[keys[i]];
+                        }
+                    }
+                }
+                None => {
+                    let per_row = column.get_array_memory_size() / n;
+                    sizes.iter_mut().for_each(|s| *s += per_row);
+                }
+            }
+        }
+        _ => {
+            if let Some(lens) = var_len_sizes(column.as_ref()) {
+                for (s, l) in sizes.iter_mut().zip(lens) {
+                    *s += l;
+                }
+            } else {
+                let per_row = column.get_array_memory_size() / n;
+                sizes.iter_mut().for_each(|s| *s += per_row);
+            }
+        }
+    }
+}
+
+/// Estimated uncompressed bytes per row, summed over all columns.
+pub fn estimate_row_sizes(batch: &RecordBatch) -> Vec<usize> {
+    let mut sizes = vec![0usize; batch.num_rows()];
+    for column in batch.columns() {
+        add_column_sizes(column, &mut sizes);
+    }
+    sizes
+}
+
+/// Contiguous `(offset, len)` ranges whose estimated size stays within `budget`; a single row
+/// over the budget gets its own range. An empty input yields no ranges.
+pub fn slice_ranges(row_sizes: &[usize], budget: usize) -> Vec<(usize, usize)> {
+    let mut ranges = vec![];
+    let mut start = 0;
+    let mut acc = 0usize;
+    for (i, &size) in row_sizes.iter().enumerate() {
+        if i > start && acc.saturating_add(size) > budget {
+            ranges.push((start, i - start));
+            start = i;
+            acc = 0;
+        }
+        acc = acc.saturating_add(size);
+    }
+    if start < row_sizes.len() {
+        ranges.push((start, row_sizes.len() - start));
+    }
+    ranges
+}
+
 /// Writes rows from the stream and tracks event time ranges.
 ///
 /// Also folds a running `max_sort_key_time` across every received `PartitionRowSet`: the
@@ -1037,6 +1172,7 @@ pub async fn write_rows_and_track_times(
     file_schema: &Schema,
     logger: &Arc<dyn Logger>,
     desc: &str,
+    flush_threshold_bytes: usize,
 ) -> Result<RowSetTrackingResult> {
     let mut min_event_time: Option<DateTime<Utc>> = None;
     let mut max_event_time: Option<DateTime<Utc>> = None;
@@ -1071,13 +1207,20 @@ pub async fn write_rows_and_track_times(
             let _span = span_scope!(name = "check_non_nullable_columns");
             check_non_nullable_columns(&row_set.rows, file_schema, desc)?;
         }
-        instrument_named!(arrow_writer.write(&row_set.rows), "arrow_writer_write")
-            .await
-            .with_context(|| "arrow_writer.write")?;
-        if arrow_writer.in_progress_size() > 100 * 1024 * 1024 {
-            instrument_named!(arrow_writer.flush(), "arrow_writer_flush")
+        // Flushing only between whole batches lets a batch of wide rows grow the row group far
+        // past the threshold, so write bounded slices and check after each one.
+        let budget = (flush_threshold_bytes / 8).max(1);
+        let row_sizes = estimate_row_sizes(&row_set.rows);
+        for (offset, len) in slice_ranges(&row_sizes, budget) {
+            let slice = row_set.rows.slice(offset, len);
+            instrument_named!(arrow_writer.write(&slice), "arrow_writer_write")
                 .await
-                .with_context(|| "arrow_writer.flush")?;
+                .with_context(|| "arrow_writer.write")?;
+            if arrow_writer.in_progress_size() > flush_threshold_bytes {
+                instrument_named!(arrow_writer.flush(), "arrow_writer_flush")
+                    .await
+                    .with_context(|| "arrow_writer.flush")?;
+            }
         }
 
         // Log progress every 10MB to avoid spamming and prevent idle timeout
@@ -1257,6 +1400,7 @@ pub async fn write_partition_from_rows(
     same_run_ranges: Vec<TimeRange>,
     rb_stream: Receiver<Result<PartitionRowSet, anyhow::Error>>,
     logger: Arc<dyn Logger>,
+    flush_threshold_bytes: usize,
 ) -> Result<()> {
     let partition = write_partition_file(
         &lake,
@@ -1267,6 +1411,7 @@ pub async fn write_partition_from_rows(
         sort_order,
         rb_stream,
         logger.clone(),
+        flush_threshold_bytes,
     )
     .await?;
     let file_size = partition.file_size;
@@ -1313,6 +1458,7 @@ pub async fn write_partition_file(
     sort_order: Option<Vec<String>>,
     mut rb_stream: Receiver<Result<PartitionRowSet, anyhow::Error>>,
     logger: Arc<dyn Logger>,
+    flush_threshold_bytes: usize,
 ) -> Result<Partition> {
     let file_id = uuid::Uuid::new_v4();
     let file_path = format!(
@@ -1366,6 +1512,7 @@ pub async fn write_partition_file(
         &file_schema,
         &logger,
         &desc,
+        flush_threshold_bytes,
     )
     .await
     {

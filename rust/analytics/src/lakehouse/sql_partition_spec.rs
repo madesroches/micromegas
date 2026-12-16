@@ -171,7 +171,12 @@ impl PartitionSpec for SqlPartitionSpec {
     }
 
     #[span_fn(view = self.view_metadata.view_set_name)]
-    async fn write(&self, lake: Arc<DataLakeConnection>, logger: Arc<dyn Logger>) -> Result<()> {
+    async fn write(
+        &self,
+        lake: Arc<DataLakeConnection>,
+        logger: Arc<dyn Logger>,
+        flush_threshold_bytes: usize,
+    ) -> Result<()> {
         let stream = self.begin_write(&logger).await?;
 
         let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -186,6 +191,7 @@ impl PartitionSpec for SqlPartitionSpec {
             Vec::new(),
             rx,
             logger.clone(),
+            flush_threshold_bytes,
         ));
 
         self.extract_stream(stream, tx, join_handle).await
@@ -196,6 +202,7 @@ impl PartitionSpec for SqlPartitionSpec {
         &self,
         lake: Arc<DataLakeConnection>,
         logger: Arc<dyn Logger>,
+        flush_threshold_bytes: usize,
     ) -> Result<Partition> {
         let stream = self.begin_write(&logger).await?;
 
@@ -215,6 +222,7 @@ impl PartitionSpec for SqlPartitionSpec {
                 sort_order,
                 rx,
                 logger,
+                flush_threshold_bytes,
             )
             .await
         });

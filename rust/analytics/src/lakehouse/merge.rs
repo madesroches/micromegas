@@ -463,6 +463,7 @@ pub async fn create_merged_partition(
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let view_copy = view.clone();
     let lake = lakehouse.lake().clone();
+    let flush_threshold_bytes = lakehouse.row_group_flush_bytes().await?;
     let join_handle = spawn_with_context(write_partition_from_rows(
         lake,
         view_copy.get_meta(),
@@ -474,6 +475,7 @@ pub async fn create_merged_partition(
         Vec::new(),
         rx,
         logger.clone(),
+        flush_threshold_bytes,
     ));
     let compute_time_bounds = view.get_time_bounds();
     let ctx =

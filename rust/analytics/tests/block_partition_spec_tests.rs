@@ -11,7 +11,9 @@ use micromegas_analytics::lakehouse::partition_source_data::{
     PartitionSourceBlock, SourceDataBlocksInMemory,
 };
 use micromegas_analytics::lakehouse::view::{PartitionSpec, ViewMetadata};
-use micromegas_analytics::lakehouse::write_partition::{PartitionRowSet, RetireMatch};
+use micromegas_analytics::lakehouse::write_partition::{
+    DEFAULT_ROW_GROUP_FLUSH_MB, PartitionRowSet, RetireMatch,
+};
 use micromegas_analytics::metadata::{ProcessMetadata, StreamMetadata};
 use micromegas_analytics::response_writer::ResponseWriter;
 use micromegas_analytics::time::TimeRange;
@@ -147,7 +149,11 @@ async fn write_file_returns_an_unregistered_partition_whose_file_exists() {
         TimeRange::new(begin, end),
     );
     let partition = spec
-        .write_file(lake.clone(), Arc::new(ResponseWriter::new(None)))
+        .write_file(
+            lake.clone(),
+            Arc::new(ResponseWriter::new(None)),
+            DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
+        )
         .await
         .expect("write_file");
     assert_eq!(partition.insert_time_range, TimeRange::new(begin, end));
@@ -171,7 +177,11 @@ async fn write_file_skips_a_block_with_no_processor_for_its_format() {
         TimeRange::new(begin, end),
     );
     let partition = spec
-        .write_file(lake, Arc::new(ResponseWriter::new(None)))
+        .write_file(
+            lake,
+            Arc::new(ResponseWriter::new(None)),
+            DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
+        )
         .await
         .expect("write_file");
     assert_eq!(partition.num_rows, 1);

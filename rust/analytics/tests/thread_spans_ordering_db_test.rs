@@ -34,6 +34,7 @@ use micromegas_analytics::lakehouse::streams_view::make_streams_view;
 use micromegas_analytics::lakehouse::thread_spans_view::{ThreadSpansView, update_partition};
 use micromegas_analytics::lakehouse::view::{View, ViewMetadata};
 use micromegas_analytics::lakehouse::view_factory::{ViewFactory, default_view_factory};
+use micromegas_analytics::lakehouse::write_partition::DEFAULT_ROW_GROUP_FLUSH_MB;
 use micromegas_analytics::metadata::{find_process_with_latest_timing, find_stream_from_view};
 use micromegas_analytics::response_writer::ResponseWriter;
 use micromegas_analytics::time::{TimeRange, make_time_converter_from_latest_timing};
@@ -54,6 +55,8 @@ use micromegas_tracing::time::now;
 use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+const FLUSH_BYTES: usize = DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024;
 
 static SPAN_LOCATION: SpanLocation = SpanLocation {
     lod: Verbosity::Med,
@@ -866,6 +869,7 @@ async fn thread_spans_degenerate_range_retires_stale_partition() -> Result<()> {
         &convert_ticks,
         &wide_spec,
         &mut run1_same_run_ranges,
+        FLUSH_BYTES,
     )
     .await
     .with_context(|| "writing run 1 wide partition")?;
@@ -883,6 +887,7 @@ async fn thread_spans_degenerate_range_retires_stale_partition() -> Result<()> {
         &convert_ticks,
         &degenerate_spec,
         &mut run2_same_run_ranges,
+        FLUSH_BYTES,
     )
     .await
     .with_context(|| "writing run 2 degenerate partition")?;
@@ -1092,6 +1097,7 @@ async fn thread_spans_same_run_left_boundary_survives() -> Result<()> {
         &convert_ticks,
         &partition_a,
         &mut same_run_ranges,
+        FLUSH_BYTES,
     )
     .await
     .with_context(|| "writing degenerate partition A")?;
@@ -1102,6 +1108,7 @@ async fn thread_spans_same_run_left_boundary_survives() -> Result<()> {
         &convert_ticks,
         &partition_b,
         &mut same_run_ranges,
+        FLUSH_BYTES,
     )
     .await
     .with_context(|| "writing partition B")?;
@@ -1309,6 +1316,7 @@ async fn thread_spans_interrupted_run_reconverges() -> Result<()> {
         &convert_ticks,
         &specs[0],
         &mut interrupted_same_run_ranges,
+        FLUSH_BYTES,
     )
     .await
     .with_context(|| "writing only the first partition (simulating an interrupted run)")?;
@@ -1349,6 +1357,7 @@ async fn thread_spans_interrupted_run_reconverges() -> Result<()> {
             &convert_ticks,
             spec,
             &mut followup_same_run_ranges,
+            FLUSH_BYTES,
         )
         .await
         .with_context(|| "writing follow-up run partition")?;
@@ -1587,6 +1596,7 @@ async fn thread_spans_cross_run_regrouping_replaces_stale_partition() -> Result<
             &convert_ticks,
             spec,
             &mut run1_same_run_ranges,
+            FLUSH_BYTES,
         )
         .await
         .with_context(|| "writing run 1 partition")?;
@@ -1651,6 +1661,7 @@ async fn thread_spans_cross_run_regrouping_replaces_stale_partition() -> Result<
             &convert_ticks,
             spec,
             &mut run2_same_run_ranges,
+            FLUSH_BYTES,
         )
         .await
         .with_context(|| "writing run 2 partition")?;
@@ -1852,6 +1863,7 @@ async fn thread_spans_cross_run_degenerate_predecessor_retired_by_growing_partit
         &convert_ticks,
         &run1_specs[0],
         &mut run1_same_run_ranges,
+        FLUSH_BYTES,
     )
     .await
     .with_context(|| "writing run 1 degenerate partition")?;
@@ -1915,6 +1927,7 @@ async fn thread_spans_cross_run_degenerate_predecessor_retired_by_growing_partit
         &convert_ticks,
         &run2_specs[0],
         &mut run2_same_run_ranges,
+        FLUSH_BYTES,
     )
     .await
     .with_context(|| "writing run 2 growing partition")?;
@@ -2141,6 +2154,7 @@ async fn thread_spans_same_run_consecutive_degenerate_siblings_survive() -> Resu
             &convert_ticks,
             &spec,
             &mut same_run_ranges,
+            FLUSH_BYTES,
         )
         .await
         .with_context(|| format!("writing same-run degenerate sibling {i}"))?;

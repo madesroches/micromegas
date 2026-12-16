@@ -203,6 +203,7 @@ async fn write_partition(
     convert_ticks: &ConvertTicks,
     spec: &SourceDataBlocksInMemory,
     same_run_ranges: &[TimeRange],
+    flush_threshold_bytes: usize,
 ) -> Result<()> {
     let nb_events = hash_to_object_count(&spec.block_ids_hash)? as usize;
     info!("nb_events: {nb_events}");
@@ -229,6 +230,7 @@ async fn write_partition(
         same_run_ranges.to_vec(),
         rx,
         null_response_writer,
+        flush_threshold_bytes,
     ));
 
     let build_result: Result<PartitionRowSet> = async {
@@ -336,6 +338,7 @@ pub async fn update_partition(
     convert_ticks: &ConvertTicks,
     spec: &SourceDataBlocksInMemory,
     same_run_ranges: &mut Vec<TimeRange>,
+    flush_threshold_bytes: usize,
 ) -> Result<()> {
     let insert_range =
         blocks_insert_time_range(&spec.blocks).with_context(|| "blocks_insert_time_range")?;
@@ -350,6 +353,7 @@ pub async fn update_partition(
         convert_ticks,
         spec,
         same_run_ranges.as_slice(),
+        flush_threshold_bytes,
     )
     .await
     .with_context(|| "write_partition")?;
@@ -435,6 +439,7 @@ impl View for ThreadSpansView {
         // partition's retire step never retires an earlier one from this same run -- see
         // `update_partition`'s and `RetireMatch::Overlap`'s docs.
         let mut same_run_ranges: Vec<TimeRange> = Vec::new();
+        let flush_threshold_bytes = lakehouse.row_group_flush_bytes().await?;
         for part in &partitions {
             update_partition(
                 lakehouse.lake().clone(),
@@ -447,6 +452,7 @@ impl View for ThreadSpansView {
                 &convert_ticks,
                 part,
                 &mut same_run_ranges,
+                flush_threshold_bytes,
             )
             .await
             .with_context(|| "update_partition")?;

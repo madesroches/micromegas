@@ -13,6 +13,7 @@ fn context_with_notes(notes: Option<&str>) -> SessionContext {
             isolation: Arc::new(IsolationConfig::default()),
             self_service: SelfServiceSettings::default(),
             retention_days: 90,
+            parquet_row_group_flush_mb: 100,
         },
         DbOverrides {
             deployment_notes: notes.map(Arc::from),

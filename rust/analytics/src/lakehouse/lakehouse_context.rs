@@ -7,6 +7,7 @@ use super::migration::migrate_lakehouse;
 use super::query_deny_list::QueryDenyList;
 use super::reader_factory::ReaderFactory;
 use super::runtime::make_runtime_env;
+use super::write_partition::{DefaultPartitionWriteConfig, PartitionWriteConfigSource};
 use crate::audience::default_audience_from_env;
 use anyhow::Context;
 use anyhow::Result;
@@ -53,6 +54,7 @@ pub struct LakehouseContext {
     /// Where every session built from this context gets its DataFusion config overrides.
     /// Per-service (query vs. maintenance), so it lives on the context each service holds.
     datafusion_config: Arc<dyn DataFusionConfigSource>,
+    partition_write_config: Arc<dyn PartitionWriteConfigSource>,
 }
 
 impl LakehouseContext {
@@ -130,6 +132,7 @@ impl LakehouseContext {
             query_denials,
             default_audience,
             datafusion_config: Arc::new(NoDataFusionOverrides),
+            partition_write_config: Arc::new(DefaultPartitionWriteConfig),
         })
     }
 
@@ -163,6 +166,7 @@ impl LakehouseContext {
             query_denials,
             default_audience,
             datafusion_config: Arc::new(NoDataFusionOverrides),
+            partition_write_config: Arc::new(DefaultPartitionWriteConfig),
         }
     }
 
@@ -206,6 +210,24 @@ impl LakehouseContext {
             datafusion_config: source,
             ..self.clone()
         })
+    }
+
+    /// Clones this context with a different partition write config source, sharing caches and
+    /// the reader factory like [`Self::with_runtime`].
+    pub fn with_partition_write_config(
+        &self,
+        source: Arc<dyn PartitionWriteConfigSource>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            partition_write_config: source,
+            ..self.clone()
+        })
+    }
+
+    /// The parquet row-group flush threshold for a partition written now. Fails if the source
+    /// cannot be resolved, like [`Self::session_config`].
+    pub async fn row_group_flush_bytes(&self) -> Result<usize> {
+        self.partition_write_config.row_group_flush_bytes().await
     }
 
     /// The base `SessionConfig` for every session: DataFusion's defaults plus this context's
