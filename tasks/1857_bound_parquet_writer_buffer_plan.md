@@ -103,7 +103,7 @@ Per-column estimate in `estimate_row_sizes`, matched on `DataType`:
   `normalized_keys()` unconditionally: it panics when `values().len() == 0`, and indexing values
   with the raw key of a null row can be out of bounds.
 - Anything else (`List`, `Struct`, `Map`, other dictionary values, ...): spread the array's
-  `get_array_memory_size()` evenly over its rows. This is coarse, but no current view puts large
+  `get_array_memory_size()` evenly over its rows. This is coarse, but no built-in view puts large
   data in nested columns. If one ever does, it can get a precise arm, as `Utf8` gets here.
   `get_array_memory_size()` counts whole underlying buffers, so a sliced nested array is
   overestimated; that only produces smaller slices, costing speed, not correctness.
@@ -140,6 +140,10 @@ is not set (see Trade-offs).
    `write_partition_file`.
 4. `rust/analytics/tests/write_partition_tests.rs`: update the 5 existing calls (pass
    `DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024`) and add the new tests below.
+   The regression test needs the store to read the file back, but `make_arrow_writer_with_schema`
+   creates its `Arc<InMemory>` locally. Make the helper take (or return) the store and path, or
+   add a sibling helper, as `write_single_row_parquet` in
+   `rust/analytics/tests/merge_scan_partitioning_tests.rs` takes the store as a parameter.
 5. Docs and changelog (see Documentation).
 
 ## Files to Modify
@@ -159,8 +163,6 @@ is not set (see Trade-offs).
 - **A separate env var for the slice budget.** This would add a knob with no clear use. Deriving
   the budget as a fraction of the threshold bounds the overshoot relative to the value the
   operator chose.
-- **Precise recursive sizing for nested types.** That means more code for columns that hold no
-  large data today. The even-spread fallback keeps the function total.
 - **A smaller `datafusion.execution.batch_size` for merges.** This lowers the overshoot in
   proportion but never bounds it, and it slows every merge. It is out of scope, as in the issue.
 
@@ -211,7 +213,8 @@ object store already used in `write_partition_tests.rs`.
   (e.g. seeded pseudo-random alphanumerics), not repeated characters, so dictionary
   encoding cannot shrink them. Under the old code the whole batch lands in one row group of
   several MiB, so this test fails without the fix.
-- Row integrity: the same test reads back the file and checks the row count and the order of
+- Row integrity: the same test reads back the file (bytes from `store.get(&path).await?.bytes()`,
+  through `ParquetRecordBatchReaderBuilder`) and checks the row count and the order of
   `msg` values, so the slicing neither drops nor reorders rows.
 
 ## Open Questions
