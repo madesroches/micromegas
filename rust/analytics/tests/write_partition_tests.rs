@@ -1,19 +1,25 @@
 use chrono::{DateTime, TimeDelta, Utc};
-use datafusion::arrow::array::{Int32Array, RecordBatch};
+use datafusion::arrow::array::{
+    Array, DictionaryArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
+};
+use datafusion::arrow::datatypes::Int32Type;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::parquet::arrow::AsyncArrowWriter;
+use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use micromegas_analytics::lakehouse::async_parquet_writer::AsyncParquetWriter;
 use micromegas_analytics::lakehouse::view::ViewMetadata;
 use micromegas_analytics::lakehouse::write_partition::{
-    LockPurpose, PartitionRowSet, partition_lock_key, refresh_lock_delay, write_partition_file,
-    write_rows_and_track_times,
+    DEFAULT_ROW_GROUP_FLUSH_MB, LockPurpose, PartitionRowSet, estimate_row_sizes,
+    parse_row_group_flush_bytes, partition_lock_key, refresh_lock_delay, slice_ranges,
+    write_partition_file, write_rows_and_track_times,
 };
 use micromegas_analytics::response_writer::ResponseWriter;
 use micromegas_analytics::time::TimeRange;
 use micromegas_ingestion::data_lake_connection::DataLakeConnection;
 use micromegas_telemetry::blob_storage::BlobStorage;
+use object_store::ObjectStoreExt;
 use object_store::buffered::BufWriter;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -42,12 +48,21 @@ fn make_arrow_writer() -> AsyncArrowWriter<AsyncParquetWriter> {
 }
 
 fn make_arrow_writer_with_schema(schema: Arc<Schema>) -> AsyncArrowWriter<AsyncParquetWriter> {
+    make_arrow_writer_with_store(schema).0
+}
+
+/// Also returns the store and path so a test can read the written file back.
+fn make_arrow_writer_with_store(
+    schema: Arc<Schema>,
+) -> (AsyncArrowWriter<AsyncParquetWriter>, Arc<InMemory>, Path) {
     let store = Arc::new(InMemory::new());
     let path = Path::from("test/output.parquet");
     let byte_counter = Arc::new(AtomicI64::new(0));
-    let buf_writer = BufWriter::new(store, path);
+    let buf_writer = BufWriter::new(store.clone(), path.clone());
     let parquet_writer = AsyncParquetWriter::new(buf_writer, byte_counter);
-    AsyncArrowWriter::try_new(parquet_writer, schema, None).expect("AsyncArrowWriter::try_new")
+    let writer =
+        AsyncArrowWriter::try_new(parquet_writer, schema, None).expect("AsyncArrowWriter::try_new");
+    (writer, store, path)
 }
 
 /// A one-row, one-column (`x: Int32`) batch matching `make_arrow_writer`'s schema.
@@ -92,6 +107,7 @@ async fn test_write_rows_propagates_err_from_channel() {
         &one_column_schema(),
         &logger,
         "test",
+        DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
     )
     .await;
 
@@ -142,6 +158,7 @@ async fn write_rows_folds_a_running_max_not_last_row_set_wins() {
         &one_column_schema(),
         &logger,
         "test",
+        DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
     )
     .await
     .expect("write_rows_and_track_times should succeed");
@@ -185,6 +202,7 @@ async fn write_rows_none_row_set_poisons_max_sort_key_time() {
         &one_column_schema(),
         &logger,
         "test",
+        DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
     )
     .await
     .expect("write_rows_and_track_times should succeed");
@@ -224,6 +242,7 @@ async fn write_rows_rejects_null_under_declared_non_nullable_column() {
         &one_column_schema(),
         &logger,
         "test",
+        DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
     )
     .await;
 
@@ -259,6 +278,7 @@ async fn write_rows_accepts_null_when_field_declared_nullable() {
         &nullable_one_column_schema(),
         &logger,
         "test",
+        DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
     )
     .await
     .expect("a NULL under a declared nullable column must succeed");
@@ -447,4 +467,186 @@ fn lock_purposes_do_not_share_keys() {
         insert,
         partition_lock_key(LockPurpose::Insert, "blocks", "pid", begin, end)
     );
+}
+
+#[test]
+fn parse_row_group_flush_bytes_handles_unset_valid_and_invalid() {
+    let default = DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024;
+    assert_eq!(
+        parse_row_group_flush_bytes(Err(std::env::VarError::NotPresent)),
+        default
+    );
+    assert_eq!(
+        parse_row_group_flush_bytes(Ok("64".to_string())),
+        64 * 1024 * 1024
+    );
+    assert_eq!(parse_row_group_flush_bytes(Ok("0".to_string())), default);
+    assert_eq!(parse_row_group_flush_bytes(Ok("abc".to_string())), default);
+}
+
+#[test]
+fn estimate_row_sizes_sums_columns_and_respects_slice_offsets() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["a", "bcd", "", "efghij"])),
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+        ],
+    )
+    .expect("batch");
+    assert_eq!(estimate_row_sizes(&batch), vec![9, 11, 8, 14]);
+    assert_eq!(estimate_row_sizes(&batch.slice(1, 2)), vec![11, 8]);
+}
+
+#[test]
+fn estimate_row_sizes_dictionary_counts_referenced_value() {
+    let dict: DictionaryArray<Int32Type> = vec![Some("long_value"), Some("x"), None, Some("x")]
+        .into_iter()
+        .collect();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        dict.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(dict)]).expect("batch");
+    assert_eq!(estimate_row_sizes(&batch), vec![14, 5, 4, 5]);
+}
+
+#[test]
+fn estimate_row_sizes_all_null_dictionary_charges_key_width() {
+    let dict: DictionaryArray<Int32Type> = vec![None::<&str>, None, None].into_iter().collect();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "d",
+        dict.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(dict)]).expect("batch");
+    assert_eq!(estimate_row_sizes(&batch), vec![4, 4, 4]);
+}
+
+#[test]
+fn estimate_row_sizes_list_spreads_memory_evenly() {
+    let list = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![Some(3)]),
+        Some(vec![]),
+    ]);
+    let expected = list.get_array_memory_size() / 3;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "l",
+        list.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(list)]).expect("batch");
+    assert_eq!(estimate_row_sizes(&batch), vec![expected; 3]);
+}
+
+#[test]
+fn slice_ranges_cover_rows_within_budget() {
+    assert!(slice_ranges(&[], 10).is_empty());
+    let sizes = vec![3usize; 10];
+    let ranges = slice_ranges(&sizes, 10);
+    let mut next = 0;
+    for (offset, len) in &ranges {
+        assert_eq!(*offset, next);
+        assert!(sizes[*offset..*offset + *len].iter().sum::<usize>() <= 10);
+        next += len;
+    }
+    assert_eq!(next, sizes.len());
+}
+
+#[test]
+fn slice_ranges_isolates_oversized_row() {
+    let sizes = vec![1, 1, 100, 1, 1];
+    assert_eq!(slice_ranges(&sizes, 10), vec![(0, 2), (2, 1), (3, 2)]);
+}
+
+/// Deterministic incompressible alphanumerics, so dictionary/LZ encoding cannot shrink them.
+fn pseudo_random_string(seed: u64, len: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ALPHABET[((state >> 33) % ALPHABET.len() as u64) as usize] as char
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn wide_row_cluster_is_split_across_bounded_row_groups() {
+    const THRESHOLD: usize = 1024 * 1024;
+    const BIG: usize = 256 * 1024;
+    let schema = Arc::new(Schema::new(vec![Field::new("msg", DataType::Utf8, false)]));
+    let mut msgs: Vec<String> = (0..400).map(|i| format!("small-{i}")).collect();
+    for k in 0..12 {
+        msgs[200 + k] = pseudo_random_string(k as u64 + 1, BIG);
+    }
+    let rows = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(msgs.clone()))],
+    )
+    .expect("batch");
+
+    let (mut writer, store, path) = make_arrow_writer_with_store(schema.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<PartitionRowSet, anyhow::Error>>(1);
+    let t0 = Utc::now();
+    tx.send(Ok(PartitionRowSet::new(
+        TimeRange::new(t0, t0 + TimeDelta::seconds(1)),
+        rows,
+        None,
+    )))
+    .await
+    .expect("send");
+    drop(tx);
+    let logger: Arc<dyn micromegas_analytics::response_writer::Logger> =
+        Arc::new(ResponseWriter::new(None));
+    write_rows_and_track_times(&mut rx, &mut writer, &schema, &logger, "test", THRESHOLD)
+        .await
+        .expect("write");
+    let file_metadata = writer.close().await.expect("close");
+
+    let budget = THRESHOLD / 8;
+    assert!(
+        file_metadata.num_row_groups() > 1,
+        "expected multiple row groups"
+    );
+    for rg in file_metadata.row_groups() {
+        assert!(
+            rg.compressed_size() as usize <= THRESHOLD + budget + BIG,
+            "row group of {} bytes exceeds the bound",
+            rg.compressed_size()
+        );
+    }
+
+    let bytes = store
+        .get(&path)
+        .await
+        .expect("get")
+        .bytes()
+        .await
+        .expect("bytes");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .expect("reader builder")
+        .build()
+        .expect("reader");
+    let mut read_back: Vec<String> = vec![];
+    for batch in reader {
+        let batch = batch.expect("batch");
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8 column");
+        read_back.extend(col.iter().map(|v| v.expect("non-null").to_string()));
+    }
+    assert_eq!(read_back, msgs);
 }

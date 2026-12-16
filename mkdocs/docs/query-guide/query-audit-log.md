@@ -316,7 +316,7 @@ that were never reached read `0.0`; `total_ms` still covers the full request.
   enforcement uses — but it doesn't count in-flight `RecordBatch`es and parquet decode buffers
   (DataFusion documents this as deliberate), the L1 byte cache or micromegas' metadata cache
   (separately accounted), or `AsyncArrowWriter` row-group buffers used by JIT materialization
-  inside a query (bounded, since row groups are capped at 128K rows). It is a monotonic
+  inside a query (bounded by `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` plus one slice). It is a monotonic
   high-water mark, so it stays valid on `error` and `incomplete` records too — even a record whose
   query failed or was abandoned reports the real peak reached before that point. It is the signal
   to use when judging whether the deployed `MICROMEGAS_DATAFUSION_MEMORY_BUDGET_MB` is set
