@@ -1098,16 +1098,15 @@ fn add_column_sizes(column: &ArrayRef, sizes: &mut [usize]) {
     match data_type {
         DataType::Boolean => sizes.iter_mut().for_each(|s| *s += 1),
         DataType::FixedSizeBinary(w) => sizes.iter_mut().for_each(|s| *s += *w as usize),
-        DataType::Dictionary(key_type, value_type) => {
+        DataType::Dictionary(key_type, _) => {
             let key_width = key_type.primitive_width().unwrap_or(0);
             let dict = column.as_any_dictionary();
-            let value_lens = if dict.values().is_empty() {
-                None
-            } else {
-                var_len_sizes(dict.values().as_ref())
-            };
-            match (value_lens, value_type.as_ref()) {
-                (Some(lens), _) => {
+            if dict.values().is_empty() {
+                sizes.iter_mut().for_each(|s| *s += key_width);
+                return;
+            }
+            match var_len_sizes(dict.values().as_ref()) {
+                Some(lens) => {
                     let keys = dict.normalized_keys();
                     for (i, s) in sizes.iter_mut().enumerate() {
                         *s += key_width;
@@ -1117,7 +1116,10 @@ fn add_column_sizes(column: &ArrayRef, sizes: &mut [usize]) {
                         }
                     }
                 }
-                _ => sizes.iter_mut().for_each(|s| *s += key_width),
+                None => {
+                    let per_row = column.get_array_memory_size() / n;
+                    sizes.iter_mut().for_each(|s| *s += per_row);
+                }
             }
         }
         _ => {
