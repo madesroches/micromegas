@@ -34,6 +34,7 @@ use crate::{
         read_scope::{CallerContext, ReadScope},
         table_scan_rewrite::TableScanRewrite,
         view_instance_table_function::ViewInstanceTableFunction,
+        view_partitions_table_function::ViewPartitionsTableFunction,
     },
     properties::{
         properties_to_dict_udf::PropertiesToDict, properties_to_jsonb_udf::PropertiesToJsonb,
@@ -151,7 +152,8 @@ pub fn register_lakehouse_functions(
 ) {
     // The call-level guard: one guard, shared (via `Arc`) across every
     // arg-addressed UDTF/UDF this call registers below -- `view_instance`, `process_spans`,
-    // `perfetto_trace_chunks`, `parse_block`, `get_payload`, and `list_partitions`' row filter.
+    // `perfetto_trace_chunks`, `parse_block`, `get_payload`, and the row filters of `list_partitions` and
+    // `view_partitions_for_insert_range`.
     // `ReadScope::All` makes every one of its checks a no-op, so this costs nothing for
     // internal/maintenance callers or an auth-unset deployment.
     let lakehouse_admin = caller.is_admin;
@@ -175,6 +177,14 @@ pub fn register_lakehouse_functions(
         "list_partitions",
         Arc::new(ListPartitionsTableFunction::new(
             lakehouse.lake().clone(),
+            audience_guard.clone(),
+        )),
+    );
+    ctx.register_udtf(
+        "view_partitions_for_insert_range",
+        Arc::new(ViewPartitionsTableFunction::new(
+            part_provider.clone(),
+            view_factory.clone(),
             audience_guard.clone(),
         )),
     );

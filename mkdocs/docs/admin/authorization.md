@@ -199,8 +199,8 @@ column resolves to one of their audiences — `processes`, `streams`, `blocks`,
 **Call-level** (`AudienceGuard`) covers five arg-addressed functions:
 `view_instance`, `process_spans`, `perfetto_trace_chunks`, `parse_block`,
 `get_payload`. A call fails with a not-found-shaped error unless its id argument
-names a process or stream in one of the caller's audiences. `list_partitions()`
-silently omits every row that isn't theirs — except `'global'` rows, which an audience-scoped
+names a process or stream in one of the caller's audiences. `list_partitions()` and `view_partitions_for_insert_range(...)`
+silently omit every row that isn't theirs — except `'global'` rows, which an audience-scoped
 admin holding no grant on anything still sees, via `AudienceGuard::global_rows_visible`'s
 `lakehouse_admin` arm (an accepted carve-out: it rides on the same `lakehouse_admin` boolean as
 the mutating-function registration gate below, so a caller who can already

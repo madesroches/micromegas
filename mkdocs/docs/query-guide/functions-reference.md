@@ -55,6 +55,12 @@ WHERE duration > 1000000;  -- > 1ms
 
 See [Admin Functions Reference](../admin/functions-reference.md#list_partitions) for details.
 
+#### `view_partitions_for_insert_range(view_set_name, view_instance_id, begin, end)` 🔧
+
+**Administrative Function** - Lists the partitions of a view instance whose insert range overlaps `[begin, end)`, for counting source partitions in a view's `count_src_query`.
+
+See [Admin Functions Reference](../admin/functions-reference.md#view_partitions_for_insert_range) for details.
+
 #### `retire_partitions(view_set_name, view_instance_id, begin_insert_time, end_insert_time)` 🔧🔒
 
 **Administrative Function** - Retires data partitions from the lakehouse for a specified time range. Admin-only (see [Authorization](../admin/authorization.md#admin-gated-lakehouse-functions)).

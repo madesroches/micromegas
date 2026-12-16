@@ -102,6 +102,30 @@ GROUP BY view_set_name;
 
 ---
 
+### `view_partitions_for_insert_range(view_set_name, view_instance_id, begin, end)`
+
+**Description**: Lists the partitions of one view instance, under the view's current file schema, whose insert range overlaps `[begin, end)`, each whole (a partition straddling an edge is returned in full). Meant for a view's `count_src_query`, to count source partitions instead of source rows without reading any parquet.
+
+**Parameters**:
+
+- `view_set_name` (String): a view set; an unknown name fails to plan
+- `view_instance_id` (String): `'global'`, or a process/stream id
+- `begin`, `end` (String or Timestamp): RFC 3339 bounds
+
+**Returns**: the columns of [`list_partitions()`](#list_partitions) except `partition_format_version`.
+
+**Usage**:
+```sql
+SELECT COALESCE(SUM(num_rows), 0) AS count
+FROM view_partitions_for_insert_range('log_entries', 'global', '{begin}', '{end}')
+```
+
+A count over partitions is not additive: a partition straddling two buckets counts whole in each. See [`count_src_query`](materialized-views.md#on-demand-views). In a view's count and extract queries the rows come from the snapshot the extract reads; in a user session they come from the live partition table.
+
+Like `list_partitions()`, rows the caller may not see are silently omitted (see [Authorization](authorization.md#query-time-audience-filtering)).
+
+---
+
 ### `retire_partitions(view_set, view_instance, start_time, end_time)`
 
 From the web app, the functions that modify the lakehouse (this one, `materialize_partitions`, `regenerate_partitions`, the `retire_partition_by_*` functions, `deny_queries` and `remove_query_denial`) run only from admin pages or in a notebook with [admin mode](web-app.md#admin-mode) on.

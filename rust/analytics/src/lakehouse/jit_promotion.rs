@@ -28,6 +28,9 @@ use std::sync::Arc;
 pub struct PromotionTarget {
     pub bucket: TimeRange,
     pub inputs: Vec<PartitionFreshnessRow>,
+    /// The bucket's own fresh source count, for a merge whose inputs' summed counts overstate it
+    /// (a non-additive count). `None` keeps the sum of the inputs.
+    pub source_count: Option<i64>,
 }
 
 /// Whether `inputs` are worth merging: at least two of them, within the object cap and the byte
@@ -82,6 +85,7 @@ pub fn promotion_candidates(
             targets.push(PromotionTarget {
                 bucket: planned.range,
                 inputs: inputs.into_iter().cloned().collect(),
+                source_count: None,
             });
         }
     }
@@ -198,6 +202,7 @@ async fn promote_one(
         lakehouse.clone(),
         view.clone(),
         hull,
+        target.source_count,
         Arc::new(ResponseWriter::new(None)),
     )
     .await

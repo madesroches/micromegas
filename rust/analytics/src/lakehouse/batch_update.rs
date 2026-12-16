@@ -219,6 +219,7 @@ async fn materialize_partition(
                 lakehouse,
                 view,
                 insert_range,
+                None,
                 logger,
             )
             .await
