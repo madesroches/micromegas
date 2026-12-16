@@ -90,18 +90,20 @@ the live provider.
 
 - New file `view_partitions_table_function.rs`, registered in `register_lakehouse_functions`
   next to `view_instance`, with `part_provider`, `view_factory` (for the instance's current file
-  schema hash: `view_factory.get_global_view(name)` when the id is `'global'`, which also covers
-  DDL and daemon-updated SQL view sets and the built-in globals, and `make_view` otherwise, after
-  the id-kind check) and the call's `AudienceGuard`. Partition metadata
+  schema hash) and the call's `AudienceGuard`. The view is resolved in `call_with_args`, as
+  `view_instance` does (`view_instance_table_function.rs`): `view_factory.get_global_view(name)`
+  when the id is `'global'` (which also covers DDL and daemon-updated SQL view sets and the
+  built-in globals), `plan_err!` on `None`; `make_view(name, id)` for a UUID id, its error mapped
+  to `DataFusionError::Plan`. An unknown view set name therefore fails to plan, so DDL validation
+  rejects it instead of letting it count 0 forever. Partition metadata
   has no per-row filter, so the audience rule is `list_partitions`' rather than
   `view_instance`'s: `'global'` is returned only when `global_rows_visible(view_set_name)`, a UUID
   instance only when it is in `readable_ids`, and the result is empty when
   denied. Do not reuse `view_instance`'s `authorize_view_instance`: it would leak `'global'`
   partition rows to scoped callers. Probe sessions run as maintenance (`ReadScope::All`) and are
-  unaffected. Follow
-  `list_partitions`: `IdKind::ProcessOrStream`, the (async) guard and provider calls in
-  `TableProvider::scan`, and an empty result for an instance id that is neither a UUID nor
-  `'global'`.
+  unaffected. Like `list_partitions`, `scan` keeps only the id-kind check
+  (`IdKind::ProcessOrStream`), the audience check and the (async) provider call, with an empty
+  result for an instance id that is neither a UUID nor `'global'`.
 - `begin`/`end` are parsed with `crate::dfext::expressions::exp_to_timestamp`, which accepts RFC 3339 strings or timestamps. `SUM` over `Int64` is `Int64`, and `COALESCE(..., 0)` keeps
   an empty range at 0 (a bare `SUM` is NULL there and `fetch_sql_partition_spec` reads the value
   without a null check), so the `count` column passes `check_count_query_schema`, and the `{begin}`/`{end}` rule still holds.
@@ -118,8 +120,7 @@ the live provider.
 What a partition count detects: a source partition added (late data), removed (retention) or
 rewritten with a different `num_rows`, and a source rebuilt under a new schema. It also flags a
 source merge that produces a partition wider than the bucket: the bucket's count jumps to the
-merged partition's rows, so the bucket is rewritten once out of the merged file, at about the cost
-of the count it replaces, and records the new value.
+merged partition's rows, so the bucket is rewritten once out of the merged file and records the new value.
 
 ### Non-additive counts
 
@@ -176,11 +177,12 @@ place of `covered`; `resolve_conflict` records `conflict_dropped` for either cov
 inputs. `batch_update.rs` and process JIT promotion pass `None`.
 
 `promotion_candidates` (`jit_promotion.rs`) and `split_promotion` (`on_demand_jit.rs`) leave it
-`None`; `update_on_demand_view` fills it afterwards for each target
-whose bucket lies inside a `CoveredPerRow` unit's range (each target lies inside exactly one
-unit, since `split_promotion` recurses only within `unit.range`), with the count over the hull of
-the target's inputs (the range `promote_one` merges), from `make_batch_partition_spec` over the
-snapshot. A unit covered by `Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
+`None`; `update_on_demand_view` fills it afterwards. A pure `pub fn
+promotion_count_ranges(units, verdicts, targets) -> Vec<Option<TimeRange>>` in `on_demand_jit.rs`
+returns, for each target, the hull of its inputs (the range `promote_one` merges) only when the
+target lies inside a `CoveredPerRow` unit's range (each target lies inside exactly one unit, since
+`split_promotion` recurses only within `unit.range`), else `None`. `update_on_demand_view` runs the
+async count per `Some` range, from `make_batch_partition_spec` over the snapshot. A unit covered by `Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
 rows inside a child bucket is that child's count too, and `None` stays exact. `promote_one`
 passes `target.source_count` to `create_merged_partition`. Without the count,
 a merge of a `CoveredPerRow` unit would record an inflated sum and be rewritten on the next
@@ -232,13 +234,16 @@ buckets, refreshed every 60 s:
    implementations; the two test providers.
 2. `view_partitions_table_function.rs` (new), `lakehouse/mod.rs`, `query.rs`: the table function
    and its registration; update the `query.rs` comment (l. 152-154) listing the functions that
-   share the call-level guard and the `audience_guard.rs` module doc ("arg-addressed guards for
-   five entry points"), the new function being `list_partitions`-style.
+   share the call-level guard; in the `audience_guard.rs` module doc, after the
+   five-entry-point paragraph, add a sentence that `list_partitions` and
+   `view_partitions_for_insert_range` also take the call-level guard but only to omit rows
+   (`global_rows_visible` / `readable_ids`), not as arg-addressed entry points, so the count
+   stays five.
 3. `jit_promotion.rs`, `merge.rs`, `batch_update.rs`: `PromotionTarget::source_count`, the
    `create_merged_partition` parameter, `promote_one` forwarding it.
 4. `on_demand_jit.rs`: `UnitVerdict::CoveredPerRow`, `needs_per_row_check` and the per-row
    check in `probe_unit`, the `covered_per_row` outcome, `PROBE_CONCURRENCY` and the two-pass
-   loop, the promotion counts.
+   loop, `promotion_count_ranges` and the promotion counts it drives.
 5. `CHANGELOG.md` (Unreleased): the SQL change is additive: new `view_partitions_for_insert_range`
    table function; per-row freshness and promotion counts
    for non-additive counts; concurrent probes; **Minor breaking change** clause for
@@ -290,9 +295,12 @@ buckets, refreshed every 60 s:
   cost.
 - A unit with a hole is stale under the per-row check; only odd leftovers pay a rewrite.
 - Daemon-updated views may use partition counts, unchanged: `verify_overlapping_partitions`
-  (`batch_update.rs:23`) merges only when the summed hashes match the range's count, so where
-  sources straddle their partitions the daemon rebuilds instead of merging; a merge that does run
-  had a matching sum, so its summed hash is correct.
+  (`batch_update.rs:23`) merges only when the summed hashes match the range's count, so where a
+  source partition straddles its partitions the daemon leaves the range unmerged at
+  `source_partition_delta` granularity (each pass re-counts it); a merge that does run had a
+  matching sum, so its summed hash is correct.
+- The promotion-count fill is a pure `pub` function, `promotion_count_ranges`, tested offline like
+  the other judge and promotion decisions.
 - Whether a count is additive is never declared or inferred from its SQL; the judge and
   promotion act on `Σ` against the fresh count.
 - `ProcessBlocksView` keeps its infinite byte cap. The per-row check applies to it as to any
@@ -317,8 +325,8 @@ buckets, refreshed every 60 s:
     alternative, and what it implies: a straddling source partition counts whole, so the first
     read after the daemon merges a source hour rewrites each bucket narrower than the hour once;
     switching an existing view to it rewrites each bucket once. A daemon-updated view may use
-    it too; where a source partition straddles its partitions, the daemon rebuilds the range
-    instead of merging it. The view set a partition count names must sit in a lower
+    it too; where a source partition straddles its partitions, the daemon leaves the range
+    unmerged at `source_partition_delta` granularity (each pass re-counts it). The view set a partition count names must sit in a lower
     `update_group` than a daemon-updated view that counts it, and must not be an on-demand view
     (author obligations, like the existing count-source rule); validation checks neither.
   - "Author obligations (not enforced, but easy to get wrong)" section (l. 239): add both
@@ -352,6 +360,10 @@ Unit tests (no DB):
     row.
   - `promotion_targets` (via the `targets_for` helper, next to `promotion_targets_eligibility`):
     a `CoveredPerRow` unit is promoted like a `Covered` one.
+  - `promotion_count_ranges`: `Covered` gives `None`, `CoveredPerRow` gives the inputs' hull, and
+    split children map to their own unit.
+  - An unknown view set name fails to plan in `view_partitions_for_insert_range` (a test next to
+    the table function tests below).
 - In `rust/analytics/tests/session_range_tests.rs` (it already imports `PartitionCache` and has
   `make_offline_lakehouse_context`):
   - `PartitionCache::fetch_insert_range`: overlap by insert time, view/instance/schema filtering,
@@ -379,14 +391,3 @@ rule no live-DB test is added for a new feature. It is covered by the manual ste
 3. On a test environment with merged hourly partitions, read the last hour of an on-demand view
    over `measures` with a partition count, repeatedly. Expected: a few seconds per read, one
    slower read after each hourly merge, and `covered_per_row` for units over the byte cap.
-
-## Open Questions
-
-- Should the target-to-count-range decision for the promotion-count fill move into a pure `pub`
-  function (e.g. `promotion_count_ranges(units, verdicts, targets) -> Vec<Option<TimeRange>>`,
-  returning the inputs' hull only for targets inside a `CoveredPerRow` unit), with
-  `update_on_demand_view` running the async count per `Some` range and a unit test in
-  `on_demand_jit_tests.rs` (Covered gives None, CoveredPerRow gives the hull, split children map
-  to their own unit)? As written the fill lives in async code needing a `LakehouseContext` and
-  DB, so no offline test covers it, and a wrong fill would loop split, per-row cover, re-promote
-  and rewrite on every read with only ordinary-looking metrics.
