@@ -38,12 +38,16 @@ use micromegas_analytics::lakehouse::audience_guard::{
 };
 use micromegas_analytics::lakehouse::dataframe_time_bounds::DataFrameTimeBounds;
 use micromegas_analytics::lakehouse::lakehouse_context::LakehouseContext;
+use micromegas_analytics::lakehouse::log_view::LogViewMaker;
 use micromegas_analytics::lakehouse::materialized_view::MaterializedView;
-use micromegas_analytics::lakehouse::partition_cache::NullPartitionProvider;
+use micromegas_analytics::lakehouse::partition::Partition;
+use micromegas_analytics::lakehouse::partition_cache::{NullPartitionProvider, PartitionCache};
 use micromegas_analytics::lakehouse::query::SessionRange;
 use micromegas_analytics::lakehouse::read_scope::ReadScope;
 use micromegas_analytics::lakehouse::runtime::make_runtime_env;
-use micromegas_analytics::lakehouse::view::{PartitionSpec, View};
+use micromegas_analytics::lakehouse::view::{PartitionSpec, View, ViewMetadata};
+use micromegas_analytics::lakehouse::view_factory::{ViewFactory, ViewMaker};
+use micromegas_analytics::lakehouse::view_partitions_table_function::ViewPartitionsTableFunction;
 use micromegas_analytics::time::TimeRange;
 use micromegas_ingestion::data_lake_connection::DataLakeConnection;
 use micromegas_telemetry::blob_storage::BlobStorage;
@@ -667,5 +671,104 @@ async fn instance_is_audience_guarded_matches_authorize_view_instance_arms() {
         !no_guard_mat_view.instance_is_audience_guarded(),
         "no guard at all must report false: there is no authorize_view_instance call to skip \
          ahead of"
+    );
+}
+
+fn log_view_factory() -> Arc<ViewFactory> {
+    let log_entries_view = LogViewMaker {}
+        .make_view("global")
+        .expect("log_entries global view");
+    let mut factory = ViewFactory::new(vec![log_entries_view]);
+    factory.add_view_set("log_entries".to_string(), Arc::new(LogViewMaker {}));
+    Arc::new(factory)
+}
+
+fn global_log_partition() -> Partition {
+    let begin = DateTime::parse_from_rfc3339("2024-01-01T10:00:00Z")
+        .expect("parse")
+        .to_utc();
+    let end = begin + chrono::TimeDelta::minutes(1);
+    Partition {
+        view_metadata: ViewMetadata {
+            view_set_name: Arc::new("log_entries".to_string()),
+            view_instance_id: Arc::new("global".to_string()),
+            file_schema_hash: LogViewMaker {}
+                .make_view("global")
+                .expect("log_entries global view")
+                .get_file_schema_hash(),
+        },
+        insert_time_range: TimeRange::new(begin, end),
+        event_time_range: Some(TimeRange::new(begin, end)),
+        updated: end,
+        file_path: Some("some/file.parquet".to_string()),
+        file_size: 100,
+        source_data_hash: 7_i64.to_le_bytes().to_vec(),
+        num_rows: 7,
+        sort_order: None,
+        max_sort_key_time: None,
+    }
+}
+
+/// `None` when the call fails to plan.
+async fn nb_view_partitions(guard: AudienceGuard, instance: &str) -> Option<usize> {
+    let mut cache = PartitionCache::empty(TimeRange::new(
+        DateTime::parse_from_rfc3339("2024-01-01T09:00:00Z")
+            .expect("parse")
+            .to_utc(),
+        DateTime::parse_from_rfc3339("2024-01-01T11:00:00Z")
+            .expect("parse")
+            .to_utc(),
+    ));
+    cache.partitions = vec![global_log_partition()];
+    let ctx = SessionContext::new();
+    ctx.register_udtf(
+        "view_partitions_for_insert_range",
+        Arc::new(ViewPartitionsTableFunction::new(
+            Arc::new(cache),
+            log_view_factory(),
+            Arc::new(guard),
+        )),
+    );
+    let sql = format!(
+        "SELECT * FROM view_partitions_for_insert_range('log_entries', '{instance}', \
+         '2024-01-01T10:00:00Z', '2024-01-01T10:01:00Z')"
+    );
+    let df = ctx.sql(&sql).await.ok()?;
+    Some(
+        df.collect()
+            .await
+            .expect("run")
+            .iter()
+            .map(|b| b.num_rows())
+            .sum(),
+    )
+}
+
+#[tokio::test]
+async fn view_partitions_for_insert_range_omits_global_rows_a_scoped_caller_may_not_see() {
+    let scoped = |admin: bool, public: Vec<String>| {
+        AudienceGuard::new(
+            audiences(&["team-alpha"]),
+            admin,
+            public,
+            unroutable_index(),
+        )
+    };
+    assert_eq!(
+        nb_view_partitions(scoped(false, vec![]), "global").await,
+        Some(0)
+    );
+    assert_eq!(
+        nb_view_partitions(scoped(true, vec![]), "global").await,
+        Some(1)
+    );
+    assert_eq!(
+        nb_view_partitions(scoped(false, vec!["log_entries".to_string()]), "global").await,
+        Some(1)
+    );
+    // neither a UUID nor 'global': the log view set rejects the id at plan time
+    assert_eq!(
+        nb_view_partitions(scoped(true, vec![]), "not-an-id").await,
+        None
     );
 }

@@ -64,9 +64,9 @@ if you prefer it and have no embedded quotes to escape.
 | Option | Required | Meaning |
 |---|---|---|
 | `extract_query` | Yes | Extracts one partition's worth of rows for the time range being materialized |
-| `count_src_query` | Yes | Counts the underlying source rows, to detect a stale partition. For a daemon-updated view it must count a raw, `insert_time`-bearing source table (typically `blocks`) — never the view's own extract source, and never another materialized view (a DDL view; the built-in views such as `log_entries` are not meant by this). An on-demand view instead counts the rows of the table its extract reads, see [On-demand views](#on-demand-views) |
+| `count_src_query` | Yes | Counts the underlying source rows or source partitions, to detect a stale partition. For a daemon-updated view it must count a raw, `insert_time`-bearing source table (typically `blocks`), or the partitions of one through `view_partitions_for_insert_range` — never the view's own extract source, and never another materialized view (a DDL view; the built-in views such as `log_entries` are not meant by this). An on-demand view instead counts the rows of the table its extract reads, or the partitions of that source through `view_partitions_for_insert_range`, see [On-demand views](#on-demand-views) |
 | `merge_partitions_query` | Yes | Combines multiple partitions (and answers a query spanning more than one) — `{source}` is the placeholder for the partition set being merged |
-| `update_group` | No | Where this view sits in the daemon's materialization order. Must be a number strictly greater than the `update_group` of every view this definition reads — the daemon materializes in ascending group order, which orders daemon-updated views. There is no default and no automatic inference. Omit it to make the view [on-demand](#on-demand-views) |
+| `update_group` | No | Where this view sits in the daemon's materialization order. Must be a number strictly greater than the `update_group` of every view this definition reads (a view set named only in `view_partitions_for_insert_range` is not checked, see [Author obligations](#author-obligations-not-enforced-but-easy-to-get-wrong)) — the daemon materializes in ascending group order, which orders daemon-updated views. There is no default and no automatic inference. Omit it to make the view [on-demand](#on-demand-views) |
 | `time_column` | Yes, unless both of the two below are given | The event-time column bounding each partition |
 | `min_time_column` / `max_time_column` | No | Override `time_column` individually, if the minimum and maximum event-time bounds come from different columns |
 | `source_partition_delta` | No (default `'1 day'`) | How wide a fresh partition may be, as `'<n> <unit>'` (`second(s)`, `minute(s)`, `hour(s)`, `day(s)`). Rejected on an on-demand view, which uses `max_jit_src_data` instead |
@@ -118,7 +118,8 @@ time range, so nothing is materialized for ranges nobody reads.
   whichever gives roughly 24 buckets. Closed buckets are written at that size; only the newest
   edge is written as finer buckets down to one minute, and the last 90 seconds are treated as
   still open. Each bucket is checked with `count_src_query` and rewritten only when its count no
-  longer matches, so a repeated query only refreshes the newest edge. Closed history is merged
+  longer matches, so a repeated query only refreshes the newest edge. A bucket made of finer
+  partitions that tile it is also covered when each partition still matches its own count. Closed history is merged
   into the query's bucket size by later queries.
 - **A partition never reads more than `max_jit_src_data` of source data.** The source data of a
   bucket is estimated from the sizes of the partitions the extract reads. When a stale bucket
@@ -130,8 +131,9 @@ time range, so nothing is materialized for ranges nobody reads.
   it must not read more than the cap in source data. A merge that would go over splits into
   finer ones.
 - **Cost.** The reader who asks pays: one count query per bucket, plus the extract of every stale
-  one, before the query itself runs. A dense stale range costs one probe per bucket and one
-  write per finer partition it is rewritten as. A 7-day query is about 50 count queries.
+  one, before the query itself runs. Probes run up to 8 at a time; a count over source rows reads
+  them on every query, a count over source partitions reads only metadata (next bullet). A dense
+  stale range costs one probe per bucket and one write per finer partition it is rewritten as.
   Concurrent queries over the same stale bucket, on any replica, share one extract: the others
   wait for it and skip the bucket. A bucket written less than a second ago counts as fresh.
 - **Connections.** Each in-progress extract holds one database connection, and so does an
@@ -143,7 +145,7 @@ time range, so nothing is materialized for ranges nobody reads.
   `max_connections`. That budget also includes the dedicated key-store pools (up to 4 dedicated
   pools of 4 connections each for `flight-sql-srv` and the monolith, plus `telemetry-ingestion-srv`'s
   auth pool).
-- **`count_src_query` counts the rows of the tables the extract reads**, not `blocks`. For
+- **`count_src_query` counts the rows (or partitions) of the tables the extract reads**, not `blocks`. For
   example, for an extract over `log_entries`:
 
   ```sql
@@ -155,6 +157,25 @@ time range, so nothing is materialized for ranges nobody reads.
 
   The daemon writes `blocks` before `log_entries`, so a count over `blocks` can run ahead of the
   rows and keep a short partition looking fresh for good.
+
+  Over a dense source, counting its partitions instead reads no parquet:
+
+  ```sql
+  count_src_query = $$
+    SELECT COALESCE(SUM(num_rows), 0) AS count
+    FROM view_partitions_for_insert_range('log_entries', 'global', '{begin}', '{end}')
+  $$
+  ```
+
+  A source partition that straddles a bucket's edge counts whole in each bucket, so the count is
+  not additive across partitions. The first read after the daemon merges a source hour rewrites
+  each bucket narrower than the hour once, out of the merged file; switching an existing view to
+  this form rewrites each bucket once. A daemon-updated view may use it too; where a source
+  partition straddles its partitions, the daemon leaves the range unmerged at
+  `source_partition_delta` granularity (each pass re-counts it). The view set a partition count
+  names must sit in a lower `update_group` than a daemon-updated view that counts it, and must not
+  be an on-demand view (author obligations, like the existing count-source rule); validation
+  checks neither.
 - **Chaining.** An on-demand view may read other on-demand views; they are brought up to date
   first. A daemon-updated view cannot read an on-demand one. For a chained view, the count is
   over the raw table the upstream on-demand view extracts from (for example `log_entries`) over
@@ -194,7 +215,8 @@ worse, never surface as an error at all — is caught immediately instead:
   these would re-run it on every daemon tick.
 - `update_group` must be strictly greater than the group of every other view set the definition
   reads. The check is skipped for an on-demand view, and a view with an `update_group` that reads
-  an on-demand view is rejected.
+  an on-demand view is rejected. A view set named only in `view_partitions_for_insert_range` is not resolved by
+  these checks (see [Author obligations](#author-obligations-not-enforced-but-easy-to-get-wrong)).
 - If `merge_sort_order` is given, it must actually apply to the extract query.
 - The resolved time column(s) must exist in the extract query's schema and be nanosecond
   timestamps.
@@ -252,6 +274,11 @@ conventions instead:
   case, a row that lands late in the upstream view's own partitions, after the downstream view
   has already covered that time range, is not picked up until the downstream range is
   re-materialized.
+- A view set named in `view_partitions_for_insert_range` must sit in a lower `update_group` than
+  a daemon-updated view that counts it; the `CREATE`-time check does not resolve it.
+- A view set named in `view_partitions_for_insert_range` must never be an on-demand view: it is
+  not refreshed before the count, and its partitions are reshaped per query, so the counting
+  view would keep being rewritten.
 - The merge query's aggregates must be composable over already-aggregated rows — `sum(count)`,
   never `count(*)`; carry `sum` and `count` separately and divide at read time rather than
   averaging an average.

@@ -15,6 +15,10 @@
 //! `OwnershipRewrite`'s module doc for the other side of that coupling -- so this guard is their
 //! *sole* confidentiality enforcement, not a redundant belt-and-braces check.
 //!
+//! `list_partitions` and `view_partitions_for_insert_range` also take the call-level guard, but
+//! only to omit rows (`global_rows_visible` / `readable_ids`), not as arg-addressed entry points,
+//! so the count stays five.
+//!
 //! ## One cache, one question
 //!
 //! [`crate::lakehouse::audience_guard::AudienceIndex`] answers exactly one question, for three id kinds ([`crate::lakehouse::audience_guard::IdKind`]): what

@@ -9,8 +9,9 @@ use micromegas_analytics::lakehouse::jit_partitions::PartitionFreshnessRow;
 use micromegas_analytics::lakehouse::lakehouse_context::LakehouseContext;
 use micromegas_analytics::lakehouse::log_view::LogViewMaker;
 use micromegas_analytics::lakehouse::on_demand_jit::{
-    LockedDecision, StaleUnitPlan, Unit, UnitVerdict, decide_locked, judge_unit, plan_stale_unit,
-    plan_units, promotion_targets, rewritten_since, source_bytes, split_promotion,
+    LockedDecision, StaleUnitPlan, Unit, UnitVerdict, decide_locked, judge_unit,
+    needs_per_row_check, plan_stale_unit, plan_units, promotion_count_ranges, promotion_targets,
+    rewritten_since, source_bytes, split_promotion,
 };
 use micromegas_analytics::lakehouse::partition::Partition;
 use micromegas_analytics::lakehouse::partition_cache::NullPartitionProvider;
@@ -858,5 +859,103 @@ fn decide_locked_judges_unchanged_rows_by_count() {
     assert_eq!(
         decide_locked(&unit, &same, &seen, &seen, &SCHEMA, 43, fresh_after()),
         LockedDecision::Write
+    );
+}
+
+#[test]
+fn needs_per_row_check_wants_tiling_current_rows_summing_above_the_probe() {
+    let rows = minute_rows(60, 10);
+    let unit = hour_unit(&rows);
+    assert!(needs_per_row_check(&unit, &rows, &SCHEMA, 599));
+    // equal or below the probe: covered or late data, never a per-row question
+    assert!(!needs_per_row_check(&unit, &rows, &SCHEMA, 600));
+    assert!(!needs_per_row_check(&unit, &rows, &SCHEMA, 601));
+    // outdated schema
+    let mut old_schema = minute_rows(60, 10);
+    old_schema[7].file_schema_hash = vec![9];
+    let unit_old = hour_unit(&old_schema);
+    assert!(!needs_per_row_check(&unit_old, &old_schema, &SCHEMA, 599));
+    // a hole
+    let mut holed = minute_rows(60, 10);
+    holed.remove(30);
+    let unit_holed = hour_unit(&holed);
+    assert!(!needs_per_row_check(&unit_holed, &holed, &SCHEMA, 100));
+    // a single row
+    let one = vec![row(range(0, 60), 600, &SCHEMA)];
+    let unit_one = hour_unit(&one);
+    assert!(!needs_per_row_check(&unit_one, &one, &SCHEMA, 599));
+}
+
+#[test]
+fn a_covered_per_row_unit_is_promoted_like_a_covered_one() {
+    let rows = minute_rows(60, 10);
+    let unit = plan_units(&[hour_bucket(true)], &rows).remove(0);
+    assert_eq!(
+        targets_for(&unit, &rows, UnitVerdict::CoveredPerRow, HOUR),
+        1
+    );
+}
+
+#[test]
+fn promotion_count_ranges_only_counts_covered_per_row_units() {
+    let rows = minute_rows(60, 10);
+    let unit = plan_units(&[hour_bucket(true)], &rows).remove(0);
+    let targets = promotion_targets(
+        std::slice::from_ref(&unit),
+        &rows,
+        &[UnitVerdict::CoveredPerRow],
+        HOUR,
+        &|_| 0,
+        i64::MAX,
+    );
+    let units = std::slice::from_ref(&unit);
+    assert_eq!(
+        promotion_count_ranges(units, &[UnitVerdict::CoveredPerRow], &targets),
+        vec![Some(range(0, 60))]
+    );
+    assert_eq!(
+        promotion_count_ranges(units, &[UnitVerdict::Covered], &targets),
+        vec![None]
+    );
+}
+
+#[test]
+fn promotion_count_ranges_maps_split_children_to_their_own_unit() {
+    let rows = minute_rows(60, 10);
+    // Two 30-minute units; only the second is covered per row.
+    let first = Unit {
+        range: range(0, 30),
+        rows: (0..30).collect(),
+        closed: true,
+        planned_rung: None,
+    };
+    let second = Unit {
+        range: range(30, 60),
+        rows: (30..60).collect(),
+        closed: true,
+        planned_rung: None,
+    };
+    let targets = {
+        let inputs = |r: std::ops::Range<usize>| rows[r].to_vec();
+        vec![
+            micromegas_analytics::lakehouse::jit_promotion::PromotionTarget {
+                bucket: range(0, 30),
+                inputs: inputs(0..30),
+                source_count: None,
+            },
+            micromegas_analytics::lakehouse::jit_promotion::PromotionTarget {
+                bucket: range(30, 45),
+                inputs: inputs(30..45),
+                source_count: None,
+            },
+        ]
+    };
+    assert_eq!(
+        promotion_count_ranges(
+            &[first, second],
+            &[UnitVerdict::Covered, UnitVerdict::CoveredPerRow],
+            &targets
+        ),
+        vec![None, Some(range(30, 45))]
     );
 }

@@ -81,7 +81,10 @@ Filter the range on `insert_time`, except when reading another materialized view
 [Author obligations](materialized-views.md#author-obligations-not-enforced-but-easy-to-get-wrong).
 
 A daemon-updated view counts `blocks` in `count_src_query`; an on-demand view counts the table its
-extract reads (see [On-demand views](materialized-views.md#on-demand-views)).
+extract reads (see [On-demand views](materialized-views.md#on-demand-views)). Either may count
+source partitions instead of rows through `view_partitions_for_insert_range`. For an on-demand
+view over a dense source (`measures`, `log_entries`), prefer it: the count reads only partition
+metadata, where a row count reads the `insert_time` column of every row in the bucket.
 
 Reuse an existing valid `update_group` (strictly greater than that of every view it reads) rather
 than inventing a new one. Views can share a group, and each distinct group adds one partition-list

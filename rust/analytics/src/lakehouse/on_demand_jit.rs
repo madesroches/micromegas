@@ -39,6 +39,7 @@ use super::{
 use crate::{response_writer::ResponseWriter, time::TimeRange};
 use anyhow::{Context, Result};
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use micromegas_tracing::prelude::*;
 use sqlx::PgConnection;
 use std::sync::Arc;
@@ -47,6 +48,10 @@ use std::sync::Arc;
 /// processes' global `blocks` partitions land about every second, so without it the count of the
 /// open-edge unit moves even when this process added nothing, and every waiter would re-extract.
 const FRESHNESS_WINDOW: TimeDelta = TimeDelta::seconds(1);
+
+/// How many units' probes run at once. Writes stay sequential: each holds a connection and a
+/// refresh lock.
+const PROBE_CONCURRENCY: usize = 8;
 
 /// A planned bucket, grown until it contains every partition row it intersects, and coalesced
 /// with the units it came to overlap.
@@ -65,7 +70,16 @@ pub struct Unit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitVerdict {
     Covered,
+    /// The unit's summed row counts exceed its probe, yet every row still matches its own count:
+    /// a non-additive count (e.g. a count of source partitions) over unchanged sources.
+    CoveredPerRow,
     Stale,
+}
+
+impl UnitVerdict {
+    pub fn is_covered(self) -> bool {
+        matches!(self, Self::Covered | Self::CoveredPerRow)
+    }
 }
 
 struct GrownBucket {
@@ -184,6 +198,37 @@ pub fn judge_unit(
     } else {
         UnitVerdict::Stale
     }
+}
+
+/// Whether a `Stale` verdict is worth a per-row check: the unit has at least two rows, all under
+/// the current file schema, they tile `unit.range`, and their summed recorded count exceeds
+/// `probed_count`. Only then can the excess come from a non-additive count over unchanged
+/// sources rather than from added data (which gives a sum below the probe).
+pub fn needs_per_row_check(
+    unit: &Unit,
+    rows: &[PartitionFreshnessRow],
+    file_schema_hash: &[u8],
+    probed_count: i64,
+) -> bool {
+    if unit.rows.len() < 2 {
+        return false;
+    }
+    let unit_rows: Vec<&PartitionFreshnessRow> = unit.rows.iter().map(|&i| &rows[i]).collect();
+    if unit_rows
+        .iter()
+        .any(|r| r.file_schema_hash != file_schema_hash)
+        || !tiles(unit.range, &unit_rows)
+    {
+        return false;
+    }
+    let mut sum: i64 = 0;
+    for row in &unit_rows {
+        match hash_to_object_count(&row.source_data_hash) {
+            Ok(count) => sum = sum.saturating_add(count),
+            Err(_) => return false,
+        }
+    }
+    sum > probed_count
 }
 
 /// Whether another writer rewrote the whole unit after `seen` (the unit's rows at probe time)
@@ -352,6 +397,7 @@ pub fn split_promotion(
         return vec![PromotionTarget {
             bucket: range,
             inputs: rows.iter().map(|r| (*r).clone()).collect(),
+            source_count: None,
         }];
     }
     let Some(finer) = finer_rung(rung) else {
@@ -379,6 +425,33 @@ pub fn split_promotion(
     targets
 }
 
+/// For each target, the range to count when its merge must record the bucket's own count: the
+/// hull of its inputs (what `promote_one` merges), when the target lies inside a `CoveredPerRow`
+/// unit. A `Covered` unit has `None`: its rows' counts add up to any subset's.
+pub fn promotion_count_ranges(
+    units: &[Unit],
+    verdicts: &[UnitVerdict],
+    targets: &[PromotionTarget],
+) -> Vec<Option<TimeRange>> {
+    targets
+        .iter()
+        .map(|target| {
+            let unit = units
+                .iter()
+                .zip(verdicts)
+                .find(|(unit, _)| contains(unit.range, target.bucket));
+            let (_, UnitVerdict::CoveredPerRow) = unit? else {
+                return None;
+            };
+            target
+                .inputs
+                .iter()
+                .map(|r| TimeRange::new(r.begin_insert_time, r.end_insert_time))
+                .reduce(hull)
+        })
+        .collect()
+}
+
 /// Picks the units to promote: covered, closed, exactly one planned bucket at the query's `rung`
 /// (not grown). `split_promotion` then decides what to merge within each, under the byte cap.
 /// Pure, like `promotion_candidates`.
@@ -392,7 +465,7 @@ pub fn promotion_targets(
 ) -> Vec<PromotionTarget> {
     let mut targets = vec![];
     for (unit, verdict) in units.iter().zip(verdicts) {
-        if *verdict != UnitVerdict::Covered || !unit.closed || unit.planned_rung != Some(rung) {
+        if !verdict.is_covered() || !unit.closed || unit.planned_rung != Some(rung) {
             continue;
         }
         let inputs: Vec<&PartitionFreshnessRow> = unit.rows.iter().map(|&i| &rows[i]).collect();
@@ -507,7 +580,41 @@ async fn probe_unit(
         .with_context(|| "make_batch_partition_spec")?;
     let probed = hash_to_object_count(&spec.get_source_data_hash())?;
     let verdict = judge_unit(unit, rows, &view_meta.file_schema_hash, probed, fresh_after);
+    if verdict == UnitVerdict::Stale
+        && needs_per_row_check(unit, rows, &view_meta.file_schema_hash, probed)
+    {
+        for &index in &unit.rows {
+            let row = &rows[index];
+            let row_spec = view
+                .make_batch_partition_spec(
+                    lakehouse.clone(),
+                    cache.clone(),
+                    TimeRange::new(row.begin_insert_time, row.end_insert_time),
+                )
+                .await
+                .with_context(|| "make_batch_partition_spec for a row")?;
+            if hash_to_object_count(&row_spec.get_source_data_hash())?
+                != hash_to_object_count(&row.source_data_hash)?
+            {
+                return Ok((spec, UnitVerdict::Stale));
+            }
+        }
+        return Ok((spec, UnitVerdict::CoveredPerRow));
+    }
     Ok((spec, verdict))
+}
+
+/// `probe_unit`, keeping the spec only when the unit is stale and will be written.
+async fn probe_for_write(
+    lakehouse: &Arc<LakehouseContext>,
+    view: &Arc<dyn View>,
+    view_meta: &ViewMetadata,
+    cache: &Arc<PartitionCache>,
+    unit: &Unit,
+    rows: &[PartitionFreshnessRow],
+) -> Result<(Option<Arc<dyn PartitionSpec>>, UnitVerdict)> {
+    let (spec, verdict) = probe_unit(lakehouse, view, view_meta, cache, unit, rows).await?;
+    Ok(((verdict == UnitVerdict::Stale).then_some(spec), verdict))
 }
 
 /// Writes the files of a stale unit as `plan` says, one at a time and unregistered, so the caller
@@ -777,7 +884,7 @@ async fn resolve_conflict(
     }
     let (spec, verdict) = probe_unit(lakehouse, view, view_meta, cache, grown, &rows).await?;
     match verdict {
-        UnitVerdict::Covered => {
+        UnitVerdict::Covered | UnitVerdict::CoveredPerRow => {
             info!(
                 "on-demand unit [{}, {}) is now covered by a concurrent writer: dropping write",
                 unit.range.begin.to_rfc3339(),
@@ -868,15 +975,33 @@ pub async fn update_on_demand_view(
     let mut cache = snapshot_sources(&lakehouse, on_demand_sources, scope, snapshot_range).await?;
     let mut src_partitions = source_partitions(&cache, extract_sources);
 
+    // Kept for the promotion counts: `cache` may be replaced by a wider snapshot after a conflict,
+    // which the verdicts were not judged against.
+    let probe_cache = cache.clone();
+    // Boxed so the stream's closure does not have to be higher-ranked over the unit borrow, which
+    // the compiler cannot prove `Send` through `async_trait`.
+    let probe_futures: Vec<_> = units
+        .iter()
+        .map(|unit| {
+            probe_for_write(&lakehouse, &view, &view_meta, &probe_cache, unit, &rows).boxed()
+        })
+        .collect();
+    let probes: Vec<(Option<Arc<dyn PartitionSpec>>, UnitVerdict)> = stream::iter(probe_futures)
+        .buffered(PROBE_CONCURRENCY)
+        .try_collect()
+        .await?;
+
     let mut verdicts = Vec::with_capacity(units.len());
-    for unit in &units {
-        let (spec, verdict) =
-            probe_unit(&lakehouse, &view, &view_meta, &cache, unit, &rows).await?;
+    for (unit, (spec, verdict)) in units.iter().zip(probes) {
         verdicts.push(verdict);
-        if verdict == UnitVerdict::Covered {
-            record_outcome("covered");
+        let Some(spec) = spec else {
+            record_outcome(if verdict == UnitVerdict::CoveredPerRow {
+                "covered_per_row"
+            } else {
+                "covered"
+            });
             continue;
-        }
+        };
         let bytes = |range: TimeRange| source_bytes(&src_partitions, extract_sources, range);
         let plan = plan_stale_unit(unit, &bytes, max_jit_src_bytes);
         let outcome = write_unit_locked(
@@ -920,7 +1045,18 @@ pub async fn update_on_demand_view(
     }
 
     let bytes = |range: TimeRange| source_bytes(&src_partitions, extract_sources, range);
-    let targets = promotion_targets(&units, &rows, &verdicts, rung, &bytes, max_jit_src_bytes);
+    let mut targets = promotion_targets(&units, &rows, &verdicts, rung, &bytes, max_jit_src_bytes);
+    let count_ranges = promotion_count_ranges(&units, &verdicts, &targets);
+    for (target, count_range) in targets.iter_mut().zip(count_ranges) {
+        let Some(count_range) = count_range else {
+            continue;
+        };
+        let spec = view
+            .make_batch_partition_spec(lakehouse.clone(), probe_cache.clone(), count_range)
+            .await
+            .with_context(|| "make_batch_partition_spec for a promotion count")?;
+        target.source_count = Some(hash_to_object_count(&spec.get_source_data_hash())?);
+    }
     promote_closed_buckets(
         lakehouse,
         view,

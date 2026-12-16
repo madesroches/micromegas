@@ -179,6 +179,8 @@ pub mod view_factory;
 pub mod view_instance_table_function;
 /// Plans a view definition's merge exactly as the maintenance daemon would, without executing it
 pub mod view_merge_check;
+/// `view_partitions_for_insert_range` table function
+pub mod view_partitions_table_function;
 /// Shared `Arc<ViewFactory>` rebuilt from Postgres-backed view definitions on a timer, giving
 /// `telemetry-maintenance-srv` and `flight-sql-srv` a common, reloadable view of DDL-defined view
 /// sets without a restart.

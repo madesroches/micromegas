@@ -19,6 +19,17 @@ pub trait QueryPartitionProvider: std::fmt::Display + Send + Sync + std::fmt::De
         query_range: Option<TimeRange>,
         file_schema_hash: Vec<u8>,
     ) -> Result<Vec<Partition>>;
+
+    /// Fetches the partitions of one view instance, under `file_schema_hash`, whose insert range
+    /// overlaps `insert_range`, each whole. Unlike `fetch`, the range is always insert time: the
+    /// live provider's `fetch` compares event time.
+    async fn fetch_insert_range(
+        &self,
+        view_set_name: &str,
+        view_instance_id: &str,
+        insert_range: TimeRange,
+        file_schema_hash: Vec<u8>,
+    ) -> Result<Vec<Partition>>;
 }
 
 /// PartitionCache allows to query partitions based on the insert_time range
@@ -363,6 +374,80 @@ impl QueryPartitionProvider for PartitionCache {
         }
         Ok(partitions)
     }
+
+    async fn fetch_insert_range(
+        &self,
+        view_set_name: &str,
+        view_instance_id: &str,
+        insert_range: TimeRange,
+        file_schema_hash: Vec<u8>,
+    ) -> Result<Vec<Partition>> {
+        self.fetch(
+            view_set_name,
+            view_instance_id,
+            Some(insert_range),
+            file_schema_hash,
+        )
+        .await
+    }
+}
+
+const SELECT_LIVE_PARTITION_COLUMNS: &str = "SELECT view_set_name,
+                    view_instance_id,
+                    begin_insert_time,
+                    end_insert_time,
+                    min_event_time,
+                    max_event_time,
+                    updated,
+                    file_path,
+                    file_size,
+                    file_schema_hash,
+                    source_data_hash,
+                    num_rows,
+                    sort_order,
+                    max_sort_key_time";
+
+fn rows_to_partitions(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<Partition>> {
+    let mut partitions = vec![];
+    for r in rows {
+        let view_metadata = ViewMetadata {
+            view_set_name: Arc::new(r.try_get("view_set_name")?),
+            view_instance_id: Arc::new(r.try_get("view_instance_id")?),
+            file_schema_hash: r.try_get("file_schema_hash")?,
+        };
+        // file_metadata will be loaded on-demand when needed
+        let insert_time_range = TimeRange {
+            begin: r.try_get("begin_insert_time")?,
+            end: r.try_get("end_insert_time")?,
+        };
+        let event_time_range = match (
+            r.try_get::<DateTime<Utc>, _>("min_event_time").ok(),
+            r.try_get::<DateTime<Utc>, _>("max_event_time").ok(),
+        ) {
+            (Some(begin), Some(end)) => Some(TimeRange { begin, end }),
+            (None, None) => None, // Empty partition - both NULL
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("Corrupt partition record: only one of min/max_event_time is NULL");
+            }
+        };
+        let partition = Partition {
+            view_metadata,
+            insert_time_range,
+            event_time_range,
+            updated: r.try_get("updated")?,
+            file_path: r.try_get::<String, _>("file_path").ok(),
+            file_size: r.try_get("file_size")?,
+            source_data_hash: r.try_get("source_data_hash")?,
+            num_rows: r.try_get("num_rows")?,
+            sort_order: r.try_get("sort_order")?,
+            max_sort_key_time: r.try_get("max_sort_key_time")?,
+        };
+        partition
+            .validate()
+            .with_context(|| "validating partition from database")?;
+        partitions.push(partition);
+    }
+    Ok(partitions)
 }
 
 /// A `QueryPartitionProvider` that fetches partitions directly from the database.
@@ -393,7 +478,6 @@ impl QueryPartitionProvider for LivePartitionProvider {
         query_range: Option<TimeRange>,
         file_schema_hash: Vec<u8>,
     ) -> Result<Vec<Partition>> {
-        let mut partitions = vec![];
         let rows = if let Some(range) = query_range {
             instrument_named!(
                 sqlx::query(
@@ -467,47 +551,41 @@ impl QueryPartitionProvider for LivePartitionProvider {
             .await
             .with_context(|| "listing lakehouse partitions")?
         };
-        for r in rows {
-            let view_metadata = ViewMetadata {
-                view_set_name: Arc::new(r.try_get("view_set_name")?),
-                view_instance_id: Arc::new(r.try_get("view_instance_id")?),
-                file_schema_hash: r.try_get("file_schema_hash")?,
-            };
-            // file_metadata will be loaded on-demand when needed
-            let insert_time_range = TimeRange {
-                begin: r.try_get("begin_insert_time")?,
-                end: r.try_get("end_insert_time")?,
-            };
-            let event_time_range = match (
-                r.try_get::<DateTime<Utc>, _>("min_event_time").ok(),
-                r.try_get::<DateTime<Utc>, _>("max_event_time").ok(),
-            ) {
-                (Some(begin), Some(end)) => Some(TimeRange { begin, end }),
-                (None, None) => None, // Empty partition - both NULL
-                (Some(_), None) | (None, Some(_)) => {
-                    anyhow::bail!(
-                        "Corrupt partition record: only one of min/max_event_time is NULL"
-                    );
-                }
-            };
-            let partition = Partition {
-                view_metadata,
-                insert_time_range,
-                event_time_range,
-                updated: r.try_get("updated")?,
-                file_path: r.try_get::<String, _>("file_path").ok(),
-                file_size: r.try_get("file_size")?,
-                source_data_hash: r.try_get("source_data_hash")?,
-                num_rows: r.try_get("num_rows")?,
-                sort_order: r.try_get("sort_order")?,
-                max_sort_key_time: r.try_get("max_sort_key_time")?,
-            };
-            partition
-                .validate()
-                .with_context(|| "validating partition from database")?;
-            partitions.push(partition);
-        }
-        Ok(partitions)
+        rows_to_partitions(rows)
+    }
+
+    #[span_fn]
+    async fn fetch_insert_range(
+        &self,
+        view_set_name: &str,
+        view_instance_id: &str,
+        insert_range: TimeRange,
+        file_schema_hash: Vec<u8>,
+    ) -> Result<Vec<Partition>> {
+        let sql = format!(
+            "{SELECT_LIVE_PARTITION_COLUMNS}
+             FROM lakehouse_partitions
+             WHERE view_set_name = $1
+             AND view_instance_id = $2
+             AND begin_insert_time < $3
+             AND end_insert_time > $4
+             AND file_schema_hash = $5
+             ORDER BY begin_insert_time, file_path
+             ;"
+        );
+        let rows = instrument_named!(
+            sqlx::query(&sql)
+                .bind(view_set_name)
+                .bind(view_instance_id)
+                .bind(insert_range.end)
+                .bind(insert_range.begin)
+                .bind(file_schema_hash)
+                .fetch_all(&self.db_pool),
+            "sql_select_live_partitions_insert_range"
+        )
+        .await
+        .with_context(|| "listing lakehouse partitions by insert range")?;
+        rows_to_partitions(rows)
     }
 }
 
@@ -528,6 +606,16 @@ impl QueryPartitionProvider for NullPartitionProvider {
         _view_set_name: &str,
         _view_instance_id: &str,
         _query_range: Option<TimeRange>,
+        _file_schema_hash: Vec<u8>,
+    ) -> Result<Vec<Partition>> {
+        Ok(vec![])
+    }
+
+    async fn fetch_insert_range(
+        &self,
+        _view_set_name: &str,
+        _view_instance_id: &str,
+        _insert_range: TimeRange,
         _file_schema_hash: Vec<u8>,
     ) -> Result<Vec<Partition>> {
         Ok(vec![])

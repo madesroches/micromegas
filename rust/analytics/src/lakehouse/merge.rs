@@ -396,7 +396,9 @@ fn partition_set_stats(
     Ok((sum_size, source_hash))
 }
 
-/// Creates a merged partition from a set of existing partitions.
+/// Creates a merged partition from a set of existing partitions. `source_count` overrides the
+/// merged partition's `source_data_hash` (the sum of the inputs' when `None`), for a view whose
+/// source count does not add up across partitions.
 #[span_fn(view = view.get_view_set_name())]
 pub async fn create_merged_partition(
     partitions_to_merge: Arc<PartitionCache>,
@@ -404,6 +406,7 @@ pub async fn create_merged_partition(
     lakehouse: Arc<LakehouseContext>,
     view: Arc<dyn View>,
     insert_range: TimeRange,
+    source_count: Option<i64>,
     logger: Arc<dyn Logger>,
 ) -> Result<()> {
     let view_set_name = &view.get_view_set_name();
@@ -428,8 +431,9 @@ pub async fn create_merged_partition(
             .with_context(|| "writing log")?;
         return Ok(());
     }
-    let (sum_size, source_hash) = partition_set_stats(view.clone(), &filtered_partitions)
+    let (sum_size, summed_hash) = partition_set_stats(view.clone(), &filtered_partitions)
         .with_context(|| "partition_set_stats")?;
+    let source_hash = source_count.unwrap_or(summed_hash);
     logger
         .write_log_entry(format!(
             "{desc}: merging {} partitions sum_size={sum_size}",
