@@ -479,22 +479,8 @@ impl QueryPartitionProvider for LivePartitionProvider {
         file_schema_hash: Vec<u8>,
     ) -> Result<Vec<Partition>> {
         let rows = if let Some(range) = query_range {
-            instrument_named!(
-                sqlx::query(
-                    "SELECT view_set_name,
-                    view_instance_id,
-                    begin_insert_time,
-                    end_insert_time,
-                    min_event_time,
-                    max_event_time,
-                    updated,
-                    file_path,
-                    file_size,
-                    file_schema_hash,
-                    source_data_hash,
-                    num_rows,
-                    sort_order,
-                    max_sort_key_time
+            let sql = format!(
+                "{SELECT_LIVE_PARTITION_COLUMNS}
              FROM lakehouse_partitions
              WHERE view_set_name = $1
              AND view_instance_id = $2
@@ -506,46 +492,36 @@ impl QueryPartitionProvider for LivePartitionProvider {
              AND max_event_time >= $4
              AND file_schema_hash = $5
              ORDER BY begin_insert_time, file_path
-             ;",
-                )
-                .bind(view_set_name)
-                .bind(view_instance_id)
-                .bind(range.end)
-                .bind(range.begin)
-                .bind(file_schema_hash)
-                .fetch_all(&self.db_pool),
+             ;"
+            );
+            instrument_named!(
+                sqlx::query(&sql)
+                    .bind(view_set_name)
+                    .bind(view_instance_id)
+                    .bind(range.end)
+                    .bind(range.begin)
+                    .bind(file_schema_hash)
+                    .fetch_all(&self.db_pool),
                 "sql_select_live_partitions"
             )
             .await
             .with_context(|| "listing lakehouse partitions")?
         } else {
-            instrument_named!(
-                sqlx::query(
-                    "SELECT view_set_name,
-                    view_instance_id,
-                    begin_insert_time,
-                    end_insert_time,
-                    min_event_time,
-                    max_event_time,
-                    updated,
-                    file_path,
-                    file_size,
-                    file_schema_hash,
-                    source_data_hash,
-                    num_rows,
-                    sort_order,
-                    max_sort_key_time
+            let sql = format!(
+                "{SELECT_LIVE_PARTITION_COLUMNS}
              FROM lakehouse_partitions
              WHERE view_set_name = $1
              AND view_instance_id = $2
              AND file_schema_hash = $3
              ORDER BY begin_insert_time, file_path
-             ;",
-                )
-                .bind(view_set_name)
-                .bind(view_instance_id)
-                .bind(file_schema_hash)
-                .fetch_all(&self.db_pool),
+             ;"
+            );
+            instrument_named!(
+                sqlx::query(&sql)
+                    .bind(view_set_name)
+                    .bind(view_instance_id)
+                    .bind(file_schema_hash)
+                    .fetch_all(&self.db_pool),
                 "sql_select_live_partitions"
             )
             .await
