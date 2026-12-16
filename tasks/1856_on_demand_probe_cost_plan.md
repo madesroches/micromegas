@@ -115,8 +115,10 @@ the live provider.
   `begin_insert_time < $end AND end_insert_time > $begin` with the view, instance and schema
   filters, `NullPartitionProvider` returns nothing. The two test providers in
   `rust/analytics/tests/session_range_tests.rs` implement it too.
-- It is not banned from stored scans: its arguments are literals after `{begin}`/`{end}`
-  substitution, and over the same partitions it returns the same rows.
+- It is left unbanned from stored scans, like `list_partitions`: its arguments are literals after
+  `{begin}`/`{end}` substitution, and in count and extract queries (which run as maintenance) its
+  rows do not depend on the caller. A merge query calling it is planned in the reader's own
+  session and sees only the rows that reader may see.
 
 What a partition count detects: a source partition added (late data), removed (retention) or
 rewritten with a different `num_rows`, and a source rebuilt under a new schema. It also flags a
@@ -184,7 +186,7 @@ target lies inside a `CoveredPerRow` unit's range (each target lies inside exact
 async count per `Some` range, from `make_batch_partition_spec` over the initial probe snapshot,
 kept as `probe_cache = cache.clone()` (an `Arc`) before the write pass, not over `cache`, which
 `resolve_conflict` may replace with a wider snapshot the verdicts were not judged against. A unit covered by `Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
-rows inside a child bucket is that child's count too, and `None` stays exact. `promote_one`
+rows inside a child bucket is that child's count too, so `None` is exact for such a unit. A `Covered` unit that `judge_unit` accepted despite `Σ != probed` (rows tile the unit and were written within `FRESHNESS_WINDOW`) gets `None` too, so a merge straddling it records the inflated sum and the next probe rewrites the unit once. `promote_one`
 passes `target.source_count` to `create_merged_partition`. Without the count,
 a merge of a `CoveredPerRow` unit would record an inflated sum and be rewritten on the next
 probe, undoing the merge.
@@ -234,7 +236,9 @@ buckets, refreshed every 60 s:
 1. `partition_cache.rs`: `QueryPartitionProvider::fetch_insert_range` and its three
    implementations; the two test providers.
 2. `view_partitions_table_function.rs` (new), `lakehouse/mod.rs`, `query.rs`: the table function
-   and its registration; update the `query.rs` comment (l. 152-154) listing the functions that
+   and its registration (a `pub` constructor taking `(part_provider, view_factory,
+   audience_guard)` and a `pub mod` in `lakehouse/mod.rs`, like `ListPartitionsTableFunction::new`,
+   so the audience test can build it directly); update the `query.rs` comment (l. 152-154) listing the functions that
    share the call-level guard; in the `audience_guard.rs` module doc, after the
    five-entry-point paragraph, add a sentence that `list_partitions` and
    `view_partitions_for_insert_range` also take the call-level guard but only to omit rows
@@ -298,8 +302,6 @@ buckets, refreshed every 60 s:
   source partition straddles its partitions the daemon leaves the range unmerged at
   `source_partition_delta` granularity (each pass re-counts it); a merge that does run had a
   matching sum, so its summed hash is correct.
-- The promotion-count fill is a pure `pub` function, `promotion_count_ranges`, tested offline like
-  the other judge and promotion decisions.
 - Whether a count is additive is never declared or inferred from its SQL; the judge and
   promotion act on `Σ` against the fresh count.
 - `ProcessBlocksView` keeps its infinite byte cap. The per-row check applies to it as to any
@@ -381,7 +383,10 @@ Unit tests (no DB):
   `'global'` `log_entries` partition, with `AudienceGuard::new(audiences(&["team-alpha"]), false,
   vec![], unroutable_index())`, `view_partitions_for_insert_range('log_entries', 'global', ...)`
   returns no rows; with `lakehouse_admin = true`, or `log_entries` among the public view sets, it
-  returns them; an id that is neither a UUID nor `'global'` returns nothing.
+  returns them; an id that is neither a UUID nor `'global'` returns nothing. `make_session_context`
+  with a scoped caller needs the `processes`/`streams` global views, so the test builds the table
+  function directly and registers it on a bare `SessionContext`, as the existing
+  `MaterializedView` audience test does.
 
 `LivePartitionProvider::fetch_insert_range` needs a real Postgres; per the project's testing
 rule no live-DB test is added for a new feature. It is covered by the manual steps.
