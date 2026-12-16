@@ -59,7 +59,7 @@ See [Admin Functions Reference](../admin/functions-reference.md#list_partitions)
 
 **Administrative Function** - Lists the partitions of a view instance whose insert range overlaps `[begin, end)`, for counting source partitions in a view's `count_src_query`.
 
-See [Admin Functions Reference](../admin/functions-reference.md#view_partitions_for_insert_range) for details.
+See [Admin Functions Reference](../admin/functions-reference.md#view_partitions_for_insert_rangeview_set_name-view_instance_id-begin-end) for details.
 
 #### `retire_partitions(view_set_name, view_instance_id, begin_insert_time, end_insert_time)` 🔧🔒
 
