@@ -90,8 +90,9 @@ the live provider.
 
 - New file `view_partitions_table_function.rs`, registered in `register_lakehouse_functions`
   next to `view_instance`, with `part_provider`, `view_factory` (for the instance's current file
-  schema hash) and the call's `AudienceGuard`. The view is resolved in `call_with_args`, as
-  `view_instance` does (`view_instance_table_function.rs`): `view_factory.get_global_view(name)`
+  schema hash) and the call's `AudienceGuard`. The view is resolved in `call_with_args`, like
+  `view_instance` (`view_instance_table_function.rs`), but with this function's own rule:
+  `view_factory.get_global_view(name)`
   when the id is `'global'` (which also covers DDL and daemon-updated SQL view sets and the
   built-in globals), `plan_err!` on `None`; `make_view(name, id)` for a UUID id, its error mapped
   to `DataFusionError::Plan`. An unknown view set name therefore fails to plan, so DDL validation
@@ -163,9 +164,7 @@ cover their whole bucket, so steady-state units tile.
 
 Each per-row count opens a session, like the unit count. With a partition count it reads only
 snapshot metadata; with a data count it only runs after data was removed, and stops at the first
-row that lost some. `decide_locked` re-judges with `judge_unit` alone: a concurrent writer's
-rewrite is caught by `rewritten_since`, and anything else is written, at worst once more than
-needed.
+row that lost some.
 
 Metric: `on_demand_jit{outcome}` gains `covered_per_row`, recorded by `update_on_demand_view` in
 place of `covered`; `resolve_conflict` records `conflict_dropped` for either covered verdict.
@@ -182,7 +181,9 @@ promotion_count_ranges(units, verdicts, targets) -> Vec<Option<TimeRange>>` in `
 returns, for each target, the hull of its inputs (the range `promote_one` merges) only when the
 target lies inside a `CoveredPerRow` unit's range (each target lies inside exactly one unit, since
 `split_promotion` recurses only within `unit.range`), else `None`. `update_on_demand_view` runs the
-async count per `Some` range, from `make_batch_partition_spec` over the snapshot. A unit covered by `Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
+async count per `Some` range, from `make_batch_partition_spec` over the initial probe snapshot,
+kept as `probe_cache = cache.clone()` (an `Arc`) before the write pass, not over `cache`, which
+`resolve_conflict` may replace with a wider snapshot the verdicts were not judged against. A unit covered by `Σ == probed` has no source partition straddling a row boundary, so the sum of any subset of its
 rows inside a child bucket is that child's count too, and `None` stays exact. `promote_one`
 passes `target.source_count` to `create_merged_partition`. Without the count,
 a merge of a `CoveredPerRow` unit would record an inflated sum and be rewritten on the next
@@ -286,8 +287,6 @@ buckets, refreshed every 60 s:
 - **Concurrency alone** cuts a repeat read to ~8 s and still pays the full scan on every refresh.
 - **An in-process memo**: each `flight-sql-srv` replica would pay the cold probes separately and
   lose them on restart.
-- **Concurrent writes** after the hourly merge are out of scope: each write holds a connection
-  and a refresh lock.
 
 ## Decisions
 
@@ -340,6 +339,10 @@ buckets, refreshed every 60 s:
     partitions…".
   - The bullet at l. 146 ("counts the rows of the tables the extract reads, not blocks"): reword
     its heading so it allows a partition count.
+  - "What is checked at `CREATE` time" `update_group` rules (~l. 195-197) and the `update_group`
+    row of the Options table (~l. 69): add a qualifier that a view set named in
+    `view_partitions_for_insert_range` is not covered by those checks, pointing to the author
+    obligations section.
 - `mkdocs/docs/admin/efficient-views.md`: recommend the partition count for on-demand views over
   dense sources; l. 83 ("A daemon-updated view counts blocks...; an on-demand view counts the
   table its extract reads") must allow a partition count through
@@ -362,10 +365,13 @@ Unit tests (no DB):
     a `CoveredPerRow` unit is promoted like a `Covered` one.
   - `promotion_count_ranges`: `Covered` gives `None`, `CoveredPerRow` gives the inputs' hull, and
     split children map to their own unit.
-  - An unknown view set name fails to plan in `view_partitions_for_insert_range` (a test next to
-    the table function tests below).
 - In `rust/analytics/tests/session_range_tests.rs` (it already imports `PartitionCache` and has
   `make_offline_lakehouse_context`):
+  - Both test files build a `LogViewMaker`-backed `ViewFactory` (`LogViewMaker {}.make_view("global")`
+    into `ViewFactory::new`, as `on_demand_jit_tests.rs` does) and partition fixtures
+    (`PartitionCache::empty(range)` plus pushes onto `partitions`) carrying the `LogView`'s file
+    schema hash, so the current-schema filter keeps them.
+  - An unknown view set name fails to plan in `view_partitions_for_insert_range`.
   - `PartitionCache::fetch_insert_range`: overlap by insert time, view/instance/schema filtering,
   straddling partitions included whole.
   - The table function over a `PartitionCache` session: rows and `COALESCE(SUM(num_rows), 0)`
