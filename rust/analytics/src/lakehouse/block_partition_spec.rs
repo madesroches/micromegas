@@ -82,7 +82,12 @@ impl PartitionSpec for BlockPartitionSpec {
     }
 
     #[span_fn]
-    async fn write(&self, lake: Arc<DataLakeConnection>, logger: Arc<dyn Logger>) -> Result<()> {
+    async fn write(
+        &self,
+        lake: Arc<DataLakeConnection>,
+        logger: Arc<dyn Logger>,
+        flush_threshold_bytes: usize,
+    ) -> Result<()> {
         // Allow empty source data - write_partition_from_rows will create
         // an empty partition record if no data is sent through the channel
         let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -97,6 +102,7 @@ impl PartitionSpec for BlockPartitionSpec {
             self.same_run_ranges.clone(),
             rx,
             logger.clone(),
+            flush_threshold_bytes,
         ));
         self.stream_blocks(lake, logger, tx, join_handle).await
     }
@@ -108,6 +114,7 @@ impl PartitionSpec for BlockPartitionSpec {
         &self,
         lake: Arc<DataLakeConnection>,
         logger: Arc<dyn Logger>,
+        flush_threshold_bytes: usize,
     ) -> Result<Partition> {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let task_lake = lake.clone();
@@ -126,6 +133,7 @@ impl PartitionSpec for BlockPartitionSpec {
                 None,
                 rx,
                 task_logger,
+                flush_threshold_bytes,
             )
             .await
         });

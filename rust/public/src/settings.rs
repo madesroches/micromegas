@@ -15,6 +15,9 @@ use micromegas_analytics::lakehouse::datafusion_config::{
     DataFusionConfigOverrides, DataFusionConfigSource,
 };
 use micromegas_analytics::lakehouse::read_scope::IsolationConfig;
+use micromegas_analytics::lakehouse::write_partition::{
+    DEFAULT_ROW_GROUP_FLUSH_MB, PartitionWriteConfigSource,
+};
 use micromegas_auth::db_audience_grants::DbAudienceGrantsConfig;
 use micromegas_auth::db_snapshot::{SnapshotLoader, SnapshotSource};
 use micromegas_tracing::prelude::*;
@@ -29,6 +32,7 @@ pub const RETENTION_BY_STREAM_TAG: &str = "retention_by_stream_tag";
 pub const DATAFUSION_CONFIG_QUERY: &str = "datafusion_config_query";
 pub const DATAFUSION_CONFIG_MAINTENANCE: &str = "datafusion_config_maintenance";
 pub const DEPLOYMENT_NOTES: &str = "deployment_notes";
+pub const PARQUET_ROW_GROUP_FLUSH_MB: &str = "parquet_row_group_flush_mb";
 pub const SELF_SERVICE_MINT: &str = "self_service_mint";
 pub const SELF_SERVICE_MAX_CLAIMS_PER_CALLER: &str = "self_service_max_claims_per_caller";
 pub const SELF_SERVICE_MAX_KEYS_PER_CALLER: &str = "self_service_max_keys_per_caller";
@@ -118,6 +122,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         kind: SettingKind::DataFusionConfig,
         default: "{}",
         description: "DataFusion config overrides for the maintenance daemon's materialization and merge sessions, e.g. {\"datafusion.execution.target_partitions\": 2}. Parquet page-index reading, span collection and the information schema are fixed and cannot be overridden; merges keep their own forced optimizer settings.",
+    },
+    SettingSpec {
+        key: PARQUET_ROW_GROUP_FLUSH_MB,
+        env_var: Some("MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB"),
+        kind: SettingKind::Count,
+        default: "100",
+        description: "Size in MB at which the in-progress parquet row group is flushed when a partition is written; 0 means the default. Peak writer memory is roughly twice this value, since the previous row group may still be uploading. Lower it to trade memory for smaller row groups.",
     },
     SettingSpec {
         key: SELF_SERVICE_MINT,
@@ -299,6 +310,7 @@ pub struct DbOverrides {
     pub datafusion_config_query: Option<Arc<DataFusionConfigOverrides>>,
     pub datafusion_config_maintenance: Option<Arc<DataFusionConfigOverrides>>,
     pub deployment_notes: Option<Arc<str>>,
+    pub parquet_row_group_flush_mb: Option<u64>,
 }
 
 impl DbOverrides {
@@ -348,6 +360,7 @@ impl DbOverrides {
                 DEPLOYMENT_NOTES => {
                     out.deployment_notes = value.as_str().map(Arc::from);
                 }
+                PARQUET_ROW_GROUP_FLUSH_MB => out.parquet_row_group_flush_mb = value.as_u64(),
                 other => bail!("settings key {other:?} is registered but not handled"),
             }
         }
@@ -386,6 +399,9 @@ impl DbOverrides {
         }
         if self.deployment_notes.is_some() {
             keys.push(DEPLOYMENT_NOTES);
+        }
+        if self.parquet_row_group_flush_mb.is_some() {
+            keys.push(PARQUET_ROW_GROUP_FLUSH_MB);
         }
         keys
     }
@@ -459,6 +475,8 @@ pub struct EnvFallbacks {
     /// Fallback for `retention_days`; the maintenance services overwrite it through
     /// [`EnvFallbacks::with_deprecated_retention_days`].
     pub retention_days: u32,
+    /// Fallback for `parquet_row_group_flush_mb`.
+    pub parquet_row_group_flush_mb: u64,
 }
 
 impl EnvFallbacks {
@@ -490,6 +508,10 @@ impl EnvFallbacks {
             isolation,
             self_service,
             retention_days: DEFAULT_RETENTION_DAYS,
+            parquet_row_group_flush_mb: resolve_u64_env(
+                spec(PARQUET_ROW_GROUP_FLUSH_MB),
+                DEFAULT_ROW_GROUP_FLUSH_MB as u64,
+            ),
         })
     }
 
@@ -544,13 +566,14 @@ impl SettingsSource {
     }
 
     /// An explicit isolation config that ignores both env and DB, for `with_isolation_config`
-    /// and tests. The self-service half is the built-in defaults, and the DataFusion config
-    /// overrides are empty.
+    /// and tests. The self-service half and the row-group flush threshold are the built-in
+    /// defaults, and the DataFusion config overrides are empty.
     pub fn pinned(isolation: Arc<IsolationConfig>) -> Self {
         Self::env_only(EnvFallbacks {
             isolation,
             self_service: SelfServiceSettings::default(),
             retention_days: DEFAULT_RETENTION_DAYS,
+            parquet_row_group_flush_mb: DEFAULT_ROW_GROUP_FLUSH_MB as u64,
         })
     }
 
@@ -615,6 +638,20 @@ impl SettingsSource {
             ServiceRole::Maintenance => &o.datafusion_config_maintenance,
         };
         Ok(stored.clone().unwrap_or_default())
+    }
+
+    /// The parquet row-group flush threshold in MB. A resolved 0 means the default, since a
+    /// 0-byte threshold would flush a row group after every slice.
+    pub async fn parquet_row_group_flush_mb(&self) -> Result<u64> {
+        let o = self.overrides().await?;
+        let mb = o
+            .parquet_row_group_flush_mb
+            .unwrap_or(self.env.parquet_row_group_flush_mb);
+        Ok(if mb == 0 {
+            DEFAULT_ROW_GROUP_FLUSH_MB as u64
+        } else {
+            mb
+        })
     }
 
     /// The stored deployment notes, or `None` when unset or blank so a saved empty editor behaves
@@ -720,5 +757,13 @@ impl DataFusionConfigSource for SettingsDataFusionConfig {
             info!("datafusion config ({}): {current}", self.role);
         }
         Ok(current)
+    }
+}
+
+#[async_trait]
+impl PartitionWriteConfigSource for SettingsSource {
+    async fn row_group_flush_bytes(&self) -> Result<usize> {
+        let mb = usize::try_from(self.parquet_row_group_flush_mb().await?).unwrap_or(usize::MAX);
+        Ok(mb.saturating_mul(1024 * 1024))
     }
 }

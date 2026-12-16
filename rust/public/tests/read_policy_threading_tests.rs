@@ -434,6 +434,7 @@ async fn settings_store_outage_maps_to_status_unavailable() {
         isolation: Arc::new(IsolationConfig::default()),
         self_service: SelfServiceSettings::default(),
         retention_days: 90,
+        parquet_row_group_flush_mb: 100,
     };
     let settings = SettingsSource::new(env(), pool, Duration::from_secs(60));
     let addr = start_server(Some(auth_provider), policy, settings, None).await;
@@ -475,6 +476,7 @@ async fn every_audience_resolution_stays_filtered() {
         isolation: Arc::new(IsolationConfig::default()),
         self_service: SelfServiceSettings::default(),
         retention_days: 90,
+        parquet_row_group_flush_mb: 100,
     };
     let plan = explain_processes(
         start_server(
@@ -501,6 +503,7 @@ async fn stored_isolation_config_is_applied_to_authenticated_requests() {
         isolation: Arc::new(IsolationConfig::default()),
         self_service: SelfServiceSettings::default(),
         retention_days: 90,
+        parquet_row_group_flush_mb: 100,
     };
     let policy = || Arc::new(AudienceReadPolicy::new(AudienceGrants::empty()));
 
@@ -1028,6 +1031,7 @@ async fn deployment_notes_are_served_on_execute_and_prepare() {
             isolation: Arc::new(IsolationConfig::default()),
             self_service: SelfServiceSettings::default(),
             retention_days: 90,
+            parquet_row_group_flush_mb: 100,
         },
         DbOverrides {
             deployment_notes: Some(Arc::from("prefer the errors view")),

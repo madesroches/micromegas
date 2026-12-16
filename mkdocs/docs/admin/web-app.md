@@ -135,7 +135,7 @@ key is revoked.
 
 **Admin → Settings** (`/admin/settings`) edits the deployment-wide [settings](authorization.md#settings)
 stored in the database: `public_view_sets`, the four `self_service_*` settings, `retention_days`,
-`retention_by_stream_tag`, `datafusion_config_query`, `datafusion_config_maintenance` and `deployment_notes`. Rows are grouped by key prefix, each showing the stored value, a source
+`retention_by_stream_tag`, `datafusion_config_query`, `datafusion_config_maintenance`, `parquet_row_group_flush_mb` and `deployment_notes`. Rows are grouped by key prefix, each showing the stored value, a source
 pill (**Database** for a stored value, **Env / default** otherwise, or **Default** for a setting with
 no environment variable), and who last changed it. **Edit** opens a dialog that fits the setting (a
 toggle, a number, a list of names, a tag-to-retention row editor, an option-to-value row editor, or a multi-line text editor); **Reset** deletes the stored

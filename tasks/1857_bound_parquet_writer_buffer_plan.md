@@ -11,7 +11,8 @@ bytes, so a batch of wide rows (for example multi-MB `msg` values that a sorted 
 each other) can push GBs into the row group before the check ever runs. In one deployment this
 OOM-killed the maintenance daemon during a day-level log merge. This plan splits each incoming
 batch into zero-copy slices whose estimated size stays under a byte budget, and runs the flush
-check after each slice. It also makes the 100 MiB flush threshold an environment-variable setting.
+check after each slice. It also makes the 100 MiB flush threshold a DB-backed deployment setting,
+with an environment variable as its fallback.
 
 ## Current State
 
@@ -50,26 +51,40 @@ Both cases are the failure this plan fixes, so the built-in limit doesn't solve 
 
 ### Configuration
 
-New env var `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB`, default `100`. It sets the row-group size, in
-estimated encoded bytes, at which the writer flushes.
+New setting `parquet_row_group_flush_mb` (kind `Count`, default `100`) in the `SETTINGS` registry
+(`rust/public/src/settings.rs`), with `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` as its env fallback.
+It sets the row-group size, in estimated encoded bytes, at which the writer flushes. Resolution
+follows every other setting: stored value, then env var, then default. A resolved 0 maps to the
+default.
 
-In `write_partition.rs`:
+- `public`: `DbOverrides.parquet_row_group_flush_mb: Option<u64>`,
+  `EnvFallbacks.parquet_row_group_flush_mb: u64` (parsed with `resolve_u64_env`, default 100), and
+  `SettingsSource::parquet_row_group_flush_mb() -> Result<u64>`.
+- `analytics` (which cannot depend on `public`), following the `DataFusionConfigSource` precedent:
 
 ```rust
 pub const DEFAULT_ROW_GROUP_FLUSH_MB: usize = 100;
 
-/// Pure parse of the raw env value; unset, unparseable, or 0 → default (warn on the
-/// latter two). Testable without mutating the process env.
-pub fn parse_row_group_flush_bytes(raw: Result<String, std::env::VarError>) -> usize;
+#[async_trait]
+pub trait PartitionWriteConfigSource: Send + Sync + Debug {
+    async fn row_group_flush_bytes(&self) -> Result<usize>;
+}
 
-/// Reads the env var once (OnceLock) and caches the result.
-pub fn row_group_flush_bytes() -> usize;
+/// Default for a `LakehouseContext` nobody configured.
+pub struct DefaultPartitionWriteConfig; // DEFAULT_ROW_GROUP_FLUSH_MB MiB
 ```
 
-An invalid value warns and falls back to the default, following `MICROMEGAS_METADATA_CACHE_MB`.
+  `LakehouseContext` holds an `Arc<dyn PartitionWriteConfigSource>` (default
+  `DefaultPartitionWriteConfig`), swapped by `with_partition_write_config` and read through
+  `LakehouseContext::row_group_flush_bytes()`. `SettingsSource` implements the trait directly, and
+  the maintenance daemon and FlightSQL server install it next to `SettingsDataFusionConfig` (the
+  monolith reuses both).
 
-`write_rows_and_track_times` gains a `flush_threshold_bytes: usize` parameter. `write_partition_file`
-passes `row_group_flush_bytes()`, and tests pass small values.
+The threshold is resolved once per partition write at the callers that hold a `LakehouseContext`
+(`batch_update.rs`, `merge.rs`, `on_demand_jit.rs`, `jit_partitions.rs`, `thread_spans_view.rs`,
+`net_spans_view.rs`) and passed down as `flush_threshold_bytes: usize` through
+`PartitionSpec::write` / `write_file` → `write_partition_from_rows` / `write_partition_file` →
+`write_rows_and_track_times`. A settings read failure propagates, matching `session_config`.
 
 ### Slicing
 
@@ -132,12 +147,15 @@ is not set (see Trade-offs).
 
 ## Implementation Steps
 
-1. `write_partition.rs`: add `DEFAULT_ROW_GROUP_FLUSH_MB`, `parse_row_group_flush_bytes`, and
-   `row_group_flush_bytes` (with a `OnceLock`).
+1. `write_partition.rs`: add `DEFAULT_ROW_GROUP_FLUSH_MB`, `PartitionWriteConfigSource` and
+   `DefaultPartitionWriteConfig`; `LakehouseContext`: hold the source; `settings.rs`: register
+   `parquet_row_group_flush_mb` and implement the trait on `SettingsSource`; install it in the
+   maintenance and FlightSQL servers.
 2. `write_partition.rs`: add `estimate_row_sizes` and `slice_ranges`.
 3. `write_partition.rs`: add the `flush_threshold_bytes` parameter to `write_rows_and_track_times`
-   and replace its write/flush block with the slice loop. Pass `row_group_flush_bytes()` from
-   `write_partition_file`.
+   and replace its write/flush block with the slice loop. Thread the threshold from
+   `LakehouseContext::row_group_flush_bytes()` through `PartitionSpec::write` / `write_file`,
+   `write_partition_from_rows` and `write_partition_file`.
 4. `rust/analytics/tests/write_partition_tests.rs`: update the 5 existing calls (pass
    `DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024`) and add the new tests below.
    The regression test needs the store to read the file back, but `make_arrow_writer_with_schema`
@@ -148,9 +166,16 @@ is not set (see Trade-offs).
 
 ## Files to Modify
 
-- `rust/analytics/src/lakehouse/write_partition.rs`
-- `rust/analytics/tests/write_partition_tests.rs`
-- `mkdocs/docs/admin/maintenance.md`, `mkdocs/docs/admin/flight-sql.md`,
+- `rust/analytics/src/lakehouse/write_partition.rs`, `lakehouse_context.rs`, `view.rs`
+- Every `PartitionSpec` impl (`block_partition_spec.rs`, `sql_partition_spec.rs`,
+  `metadata_partition_spec.rs`) and every writer caller (`batch_update.rs`, `merge.rs`,
+  `on_demand_jit.rs`, `jit_partitions.rs`, `thread_spans_view.rs`, `net_spans_view.rs`)
+- `rust/public/src/settings.rs`, `rust/public/src/servers/maintenance.rs`,
+  `rust/public/src/servers/flight_sql_server.rs`
+- `rust/analytics/tests/write_partition_tests.rs`, `rust/public/tests/settings_tests.rs`, and the
+  tests that build `EnvFallbacks` literals or call the changed signatures
+- `mkdocs/docs/admin/authorization.md`, `mkdocs/docs/admin/web-app.md`,
+  `mkdocs/docs/admin/maintenance.md`, `mkdocs/docs/admin/flight-sql.md`,
   `mkdocs/docs/admin/monolith.md`
 - `mkdocs/docs/query-guide/query-audit-log.md`
 - `CHANGELOG.md`
@@ -168,35 +193,43 @@ is not set (see Trade-offs).
 
 ## Decisions
 
-- Default flush threshold stays 100 MB, but configurable via env var (user request).
-- The env value is cached in a `OnceLock`: it is read on every partition write, and caching avoids
-  repeated env lookups and repeated warnings.
-- A value of 0 maps to the default, because a 0-byte threshold would flush after every slice.
-- Invalid env value warns and falls back to the default (it is read lazily on the write path, so
-  failing hard would break every write).
-- The threshold is passed as a parameter so tests avoid env races.
+- Default flush threshold stays 100 MB, but configurable (user request).
+- Threshold is the DB-backed `parquet_row_group_flush_mb` setting with the env var as fallback (user request).
+- A resolved value of 0 maps to the default, because a 0-byte threshold would flush after every slice.
+- An unparseable env value warns and falls back to the default (`resolve_u64_env`, as for the other
+  count settings); a settings read failure fails the write, like `session_config`.
+- The threshold is passed as a parameter so tests avoid env and settings dependencies.
 
 ## Documentation
 
-- Add a `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` row to the env-var tables in
-  `mkdocs/docs/admin/maintenance.md`, `flight-sql.md` (JIT view materialization writes
-  partitions), and `monolith.md`. State the default of 100, that it bounds the in-memory row-group
-  buffer when a partition is written, that it is not accounted against
+- `mkdocs/docs/admin/authorization.md`: add a `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` /
+  `parquet_row_group_flush_mb` row to the env-var table that lists setting keys.
+- `mkdocs/docs/admin/web-app.md`: add the key to the list of settings the admin page edits.
+- `mkdocs/docs/admin/maintenance.md`, `flight-sql.md` (JIT view materialization writes
+  partitions), and `monolith.md`: an env-var row describing it as the fallback for the setting.
+  State the default of 100, that it bounds the in-memory row-group buffer when a partition is
+  written, that peak writer memory is roughly twice the value, that it is not accounted against
   `MICROMEGAS_DATAFUSION_MEMORY_BUDGET_MB`, and that lowering it trades memory for smaller row
   groups.
 - `mkdocs/docs/query-guide/query-audit-log.md` (lines ~318-319): the sentence saying the
   AsyncArrowWriter row-group buffers are "bounded, since row groups are capped at 128K rows" is
-  wrong about the reason. Reword it to say the buffer is bounded by
-  `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` plus one slice.
-- `CHANGELOG.md`: add an entry under Unreleased. Include a **Minor breaking change** clause:
-  `write_rows_and_track_times` takes a new `flush_threshold_bytes` argument.
+  wrong about the reason. Reword it to say the buffer is bounded by the `parquet_row_group_flush_mb`
+  setting plus one slice.
+- `CHANGELOG.md`: add an entry under Unreleased. Include a **Minor breaking change** clause listing
+  the changed Rust APIs (`PartitionSpec::write` / `write_file`, `write_partition_from_rows`,
+  `write_partition_file`, `write_rows_and_track_times`, `thread_spans_view::update_partition`,
+  the new `EnvFallbacks` / `DbOverrides` fields, and the new `LakehouseContext` source).
 
 ## Testing Strategy
 
 No-DB unit tests only. Everything below can be reached with constructed batches and the in-memory
 object store already used in `write_partition_tests.rs`.
 
-- `parse_row_group_flush_bytes`: unset → default; `"64"` → 64 MiB; `"0"`, `"abc"` → default.
+- Setting (`settings_tests.rs`): the spec is registered as a `Count` with its env var and default;
+  `DbOverrides` parses it; `EnvFallbacks` reads the env var and defaults to 100; stored beats env
+  beats default; 0 resolves to the default; `SettingsSource` serves the threshold in bytes and
+  errors when the store is unreachable.
+- `LakehouseContext`: the default source yields 100 MiB, and `with_partition_write_config` swaps it.
 - `estimate_row_sizes`: a `Utf8` column with rows of known lengths plus an `Int64` column gives
   exactly `len + 8` per row. A sliced input array (non-zero offset) is measured correctly. A
   dictionary column counts the referenced value length. A `List` column falls back to the even

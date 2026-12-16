@@ -36,6 +36,7 @@ fn test_settings(mint: bool, claims: i64, keys: i64, grants: i64) -> Arc<Setting
             isolation: Arc::new(IsolationConfig::default()),
             self_service: SelfServiceSettings::default(),
             retention_days: 90,
+            parquet_row_group_flush_mb: 100,
         },
         DbOverrides {
             self_service_mint: Some(mint),

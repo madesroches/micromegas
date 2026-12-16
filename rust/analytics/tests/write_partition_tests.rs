@@ -4,16 +4,19 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::Int32Type;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use micromegas_analytics::lakehouse::async_parquet_writer::AsyncParquetWriter;
+use micromegas_analytics::lakehouse::lakehouse_context::LakehouseContext;
+use micromegas_analytics::lakehouse::metadata_cache::MetadataCache;
 use micromegas_analytics::lakehouse::view::ViewMetadata;
 use micromegas_analytics::lakehouse::write_partition::{
-    DEFAULT_ROW_GROUP_FLUSH_MB, LockPurpose, PartitionRowSet, estimate_row_sizes,
-    parse_row_group_flush_bytes, partition_lock_key, refresh_lock_delay, slice_ranges,
-    write_partition_file, write_rows_and_track_times,
+    DEFAULT_ROW_GROUP_FLUSH_MB, DefaultPartitionWriteConfig, LockPurpose, PartitionRowSet,
+    PartitionWriteConfigSource, estimate_row_sizes, partition_lock_key, refresh_lock_delay,
+    slice_ranges, write_partition_file, write_rows_and_track_times,
 };
 use micromegas_analytics::response_writer::ResponseWriter;
 use micromegas_analytics::time::TimeRange;
@@ -396,6 +399,7 @@ async fn run_write_partition_file(
         None,
         rx,
         logger,
+        DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024,
     )
     .await
 }
@@ -469,19 +473,52 @@ fn lock_purposes_do_not_share_keys() {
     );
 }
 
-#[test]
-fn parse_row_group_flush_bytes_handles_unset_valid_and_invalid() {
-    let default = DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024;
+#[derive(Debug)]
+struct FixedFlushBytes(usize);
+
+#[async_trait::async_trait]
+impl PartitionWriteConfigSource for FixedFlushBytes {
+    async fn row_group_flush_bytes(&self) -> anyhow::Result<usize> {
+        Ok(self.0)
+    }
+}
+
+fn offline_lakehouse() -> LakehouseContext {
+    let (lake, _inner, _deletes) = make_unreachable_lake();
+    LakehouseContext::with_caches(
+        Arc::new(lake),
+        Arc::new(RuntimeEnv::default()),
+        Arc::new(MetadataCache::new(1024 * 1024)),
+        Arc::from("default"),
+    )
+}
+
+#[tokio::test]
+async fn default_partition_write_config_is_100_mib() {
+    let expected = 100 * 1024 * 1024;
     assert_eq!(
-        parse_row_group_flush_bytes(Err(std::env::VarError::NotPresent)),
-        default
+        DefaultPartitionWriteConfig
+            .row_group_flush_bytes()
+            .await
+            .expect("resolve"),
+        expected
     );
     assert_eq!(
-        parse_row_group_flush_bytes(Ok("64".to_string())),
-        64 * 1024 * 1024
+        offline_lakehouse()
+            .row_group_flush_bytes()
+            .await
+            .expect("resolve"),
+        expected
     );
-    assert_eq!(parse_row_group_flush_bytes(Ok("0".to_string())), default);
-    assert_eq!(parse_row_group_flush_bytes(Ok("abc".to_string())), default);
+}
+
+#[tokio::test]
+async fn with_partition_write_config_swaps_the_source() {
+    let lakehouse = offline_lakehouse().with_partition_write_config(Arc::new(FixedFlushBytes(42)));
+    assert_eq!(
+        lakehouse.row_group_flush_bytes().await.expect("resolve"),
+        42
+    );
 }
 
 #[test]

@@ -22,7 +22,7 @@ use object_store::buffered::BufWriter;
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock, atomic::AtomicI64};
+use std::sync::{Arc, atomic::AtomicI64};
 use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
@@ -1026,31 +1026,22 @@ fn check_non_nullable_columns(batch: &RecordBatch, file_schema: &Schema, desc: &
 /// Default size, in MiB, at which the parquet writer flushes the in-progress row group.
 pub const DEFAULT_ROW_GROUP_FLUSH_MB: usize = 100;
 
-/// Pure parse of the raw `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` value; unset, unparseable, or 0
-/// yield the default (warning on the latter two). Testable without mutating the process env.
-pub fn parse_row_group_flush_bytes(raw: Result<String, std::env::VarError>) -> usize {
-    let default = DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024;
-    match raw {
-        Err(_) => default,
-        Ok(s) => match s.trim().parse::<usize>() {
-            Ok(mb) if mb > 0 => mb.saturating_mul(1024 * 1024),
-            _ => {
-                warn!(
-                    "Invalid MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB value '{s}', using default {DEFAULT_ROW_GROUP_FLUSH_MB} MB"
-                );
-                default
-            }
-        },
-    }
+/// Resolves the parquet row-group flush threshold for the partitions a `LakehouseContext` writes.
+#[async_trait::async_trait]
+pub trait PartitionWriteConfigSource: Send + Sync + std::fmt::Debug {
+    /// Size in bytes at which the in-progress row group is flushed; never 0.
+    async fn row_group_flush_bytes(&self) -> Result<usize>;
 }
 
-/// Reads `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` once and caches the result, since it is
-/// consulted on every partition write.
-pub fn row_group_flush_bytes() -> usize {
-    static VALUE: OnceLock<usize> = OnceLock::new();
-    *VALUE.get_or_init(|| {
-        parse_row_group_flush_bytes(std::env::var("MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB"))
-    })
+/// The source of a `LakehouseContext` nobody configured: [`DEFAULT_ROW_GROUP_FLUSH_MB`].
+#[derive(Debug)]
+pub struct DefaultPartitionWriteConfig;
+
+#[async_trait::async_trait]
+impl PartitionWriteConfigSource for DefaultPartitionWriteConfig {
+    async fn row_group_flush_bytes(&self) -> Result<usize> {
+        Ok(DEFAULT_ROW_GROUP_FLUSH_MB * 1024 * 1024)
+    }
 }
 
 /// Per-row byte length of a string/binary array, or `None` for any other type.
@@ -1409,6 +1400,7 @@ pub async fn write_partition_from_rows(
     same_run_ranges: Vec<TimeRange>,
     rb_stream: Receiver<Result<PartitionRowSet, anyhow::Error>>,
     logger: Arc<dyn Logger>,
+    flush_threshold_bytes: usize,
 ) -> Result<()> {
     let partition = write_partition_file(
         &lake,
@@ -1419,6 +1411,7 @@ pub async fn write_partition_from_rows(
         sort_order,
         rb_stream,
         logger.clone(),
+        flush_threshold_bytes,
     )
     .await?;
     let file_size = partition.file_size;
@@ -1465,6 +1458,7 @@ pub async fn write_partition_file(
     sort_order: Option<Vec<String>>,
     mut rb_stream: Receiver<Result<PartitionRowSet, anyhow::Error>>,
     logger: Arc<dyn Logger>,
+    flush_threshold_bytes: usize,
 ) -> Result<Partition> {
     let file_id = uuid::Uuid::new_v4();
     let file_path = format!(
@@ -1518,7 +1512,7 @@ pub async fn write_partition_file(
         &file_schema,
         &logger,
         &desc,
-        row_group_flush_bytes(),
+        flush_threshold_bytes,
     )
     .await
     {

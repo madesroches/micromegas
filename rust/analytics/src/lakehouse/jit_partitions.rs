@@ -1517,6 +1517,7 @@ async fn write_bucket_locked(
 ) -> Result<BucketOutcome> {
     let lake = lakehouse.lake();
     let facts = bucket_facts(bucket)?;
+    let flush_threshold_bytes = lakehouse.row_group_flush_bytes().await?;
     let key = partition_lock_key(
         LockPurpose::Refresh,
         &view_meta.view_set_name,
@@ -1585,7 +1586,7 @@ async fn write_bucket_locked(
         let mut written: Vec<Partition> = Vec::with_capacity(block_specs.len());
         for block_spec in &block_specs {
             match block_spec
-                .write_file(lake.clone(), logger.clone())
+                .write_file(lake.clone(), logger.clone(), flush_threshold_bytes)
                 .await
                 .with_context(|| "block_spec.write_file")
             {
