@@ -106,10 +106,13 @@ Per-column estimate in `estimate_row_sizes`, matched on `DataType`:
 - Anything else (`List`, `Struct`, `Map`, other dictionary values, ...): spread the array's
   `get_array_memory_size()` evenly over its rows. This is coarse, but no current view puts large
   data in nested columns. If one ever does, it can get a precise arm, as `Utf8` gets here.
+  `get_array_memory_size()` counts whole underlying buffers, so a sliced nested array is
+  overestimated; that only produces smaller slices, costing speed, not correctness.
 
 The slices are measured in raw Arrow bytes, but the flush check measures encoded size, which is
 usually smaller after LZ4 and dictionary encoding. That means a slice's real contribution to the
-row group is usually below its estimate, so the bound is conservative.
+row group is usually below its estimate, so the bound is conservative for incompressible and
+compressible data alike. The row group's uncompressed size is not bounded by the threshold.
 
 ### Write loop
 
@@ -147,12 +150,12 @@ is not set (see Trade-offs).
 - `rust/analytics/tests/write_partition_tests.rs`
 - `mkdocs/docs/admin/maintenance.md`, `mkdocs/docs/admin/flight-sql.md`,
   `mkdocs/docs/admin/monolith.md`
+- `mkdocs/docs/query-guide/query-audit-log.md`
 - `CHANGELOG.md`
 
 ## Trade-offs
 
-- **Built-in `set_max_row_group_bytes` instead of slicing.** It splits using the average of rows
-  already buffered, which misses exactly the clustered-large-row case (see Current State). Setting
+- **Built-in `set_max_row_group_bytes` instead of slicing.** Setting
   it as well as slicing would add a second flush mechanism that does nothing on top of the
   per-slice check, so it is left unset.
 - **A separate env var for the slice budget.** This would add a knob with no clear use. Deriving
@@ -175,6 +178,10 @@ is not set (see Trade-offs).
   buffer when a partition is written, that it is not accounted against
   `MICROMEGAS_DATAFUSION_MEMORY_BUDGET_MB`, and that lowering it trades memory for smaller row
   groups.
+- `mkdocs/docs/query-guide/query-audit-log.md` (lines ~318-319): the sentence saying the
+  AsyncArrowWriter row-group buffers are "bounded, since row groups are capped at 128K rows" is
+  wrong about the reason. Reword it to say the buffer is bounded by
+  `MICROMEGAS_PARQUET_ROW_GROUP_FLUSH_MB` plus one slice.
 - `CHANGELOG.md`: add an entry under Unreleased. Include a **Minor breaking change** clause:
   `write_rows_and_track_times` takes a new `flush_threshold_bytes` argument.
 
@@ -194,10 +201,11 @@ object store already used in `write_partition_tests.rs`.
 - **Regression for the issue**: call `write_rows_and_track_times` with a small threshold (e.g.
   1 MiB) and one row set of a few hundred rows, with a cluster of ~256 KiB `Utf8` values in the
   middle. Close the writer and read the parquet metadata. Assert that there are multiple row
-  groups and that each row group's `total_byte_size` (uncompressed) is ≤ threshold + budget + the
-  largest row. Under the old code the whole batch lands in one row group of several MiB, so this
-  test fails without the fix. The test is bounded by encoded size, the quantity the flush check
-  uses, and the uncompressed size is an upper bound on it.
+  groups and that each row group's compressed size (`rg.compressed_size()`) is ≤ threshold +
+  budget + the largest row. Build the large `msg` values from distinct, incompressible bytes
+  (e.g. seeded pseudo-random alphanumerics), not repeated characters, so LZ4 and dictionary
+  encoding cannot shrink them. Under the old code the whole batch lands in one row group of
+  several MiB, so this test fails without the fix.
 - Row integrity: the same test reads back the file and checks the row count and the order of
   `msg` values, so the slicing neither drops nor reorders rows.
 
