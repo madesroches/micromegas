@@ -17,7 +17,7 @@
     "mermaid": "^11.16.1",
     "reveal.js": "^5.2.1",
     "reveal.js-mermaid-plugin": "^11.6.0",
-    "vite": "^7.3.7"
+    "vite": "^7.3.8"
   },
   "overrides": {
     "dompurify": "^3.5.0",
