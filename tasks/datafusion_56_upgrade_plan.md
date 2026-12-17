@@ -84,7 +84,7 @@ A dependency bump plus mechanical API fixes. The only non-mechanical change is i
 
 **Validation range and empty extracts (item 6).** `assert_ordering_satisfied` stays as it is.
 Instead, `validate_view_definition` (`view_definition.rs:579-590,674`) plans against a
-non-degenerate range, `[now, now + 1s)`, for the `{begin}`/`{end}` substitution of both the
+wide, non-degenerate range, `[now - 3650 days, now)`, for the `{begin}`/`{end}` substitution of both the
 extract and count queries and for the `plan_sorted_extract` insert range. An ordinary
 `insert_time >= '{begin}' AND insert_time < '{end}'` filter then no longer folds, so the sort
 check sees the real plan. Validation still only plans and never executes, and the offline
@@ -257,6 +257,7 @@ The `log_stats` hash pin is covered by step 11.
 - Pin arrow/parquet `60.2` and object_store `0.14.3`, the resolved versions, not the `60.1` / `0.14.2` floors.
 - Accept the arrow 60 schema-hash cutover with a CHANGELOG Operational note, following earlier hash bumps (CHANGELOG.md:791); no version-stable hasher.
 - AFK: keep Manual Verification step 5's optional re-run of `test_blocks_query` and `test_ddl_materialized_view.py` (an escalated review finding proposed deleting it; keeping it changes nothing built).
+- Implementation: validate over a multi-year window rather than one second, so extracts that `date_trunc`/`date_bin` their bounds don't fold to empty and get rejected depending on the clock.
 - Implementation: the pre-bump `log_stats` hash was not re-derived on `main` (it would need a second full DataFusion 55 build); the change is confirmed instead by the test-local view's old pin differing from its recomputed post-bump bytes.
 
 ## Open Questions

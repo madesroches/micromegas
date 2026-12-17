@@ -781,3 +781,27 @@ async fn contradictory_extract_filters_are_rejected() {
         "unexpected error: {err:#}"
     );
 }
+
+#[tokio::test]
+async fn extract_with_aligned_bounds_is_accepted() {
+    let lakehouse = make_offline_lakehouse_context().await;
+    let factory = Arc::new(make_base_factory(&lakehouse));
+    let d = def(
+        "my_view",
+        "SELECT date_bin('1 minute', time) as time_bin, \
+                arrow_cast(max(audience), 'Dictionary(Int32, Utf8)') as audience, \
+                count(*) as count \
+         FROM log_entries \
+         WHERE insert_time >= date_trunc('minute', '{begin}') \
+           AND insert_time < date_trunc('minute', '{end}') \
+         GROUP BY time_bin",
+        VALID_COUNT_SRC,
+        "SELECT time_bin, arrow_cast(max(audience), 'Dictionary(Int32, Utf8)') as audience, \
+                sum(count) as count \
+         FROM {source} GROUP BY time_bin",
+        2500,
+    );
+    try_validate(&lakehouse, factory, &d)
+        .await
+        .expect("an extract that aligns its bounds is valid");
+}
