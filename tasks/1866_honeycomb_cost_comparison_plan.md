@@ -32,7 +32,7 @@ a feature-comparison section that states the gaps plainly, next to the cost figu
 - `mkdocs/mkdocs.yml` lines 108–115: the `vs. SaaS Vendors` nav section, alphabetical.
 - `welcome/public/llms.txt` lines 71–77 link each vendor page with a one-line gloss of its
   headline figures. That list is not alphabetical.
-- `README.md` line 61 says "compared with six SaaS vendors".
+- `README.md` line 60 says "compared with six SaaS vendors".
 - `mkdocs/docs/when-to-use/index.md` line 182 lists the six vendor names. Its "Limits" section
   already names several of the gaps the issue lists.
 - `build/check_docs_site.py` check 6 requires every on-site `llms.txt` link to resolve. The
@@ -55,15 +55,15 @@ docs.honeycomb.io/get-started/manage-costs/how-honeycomb-calculates-usage.
   events/year, priced by sales, and "volume discounts available". Enterprise is exempt from
   throttling; overage handling depends on the order form.
 - **Free:** 20M events and 100M metric data points per month.
-- **Retention:** events and logs 60 days (fixed); time-series metrics 13 months.
+- **Retention:** events and logs 60 days (fixed); time-series metrics 13 months by default.
 - **Other:** Telemetry Pipeline from $0.10/GB; Private Cloud (single-tenant, in the customer's
-  AWS account) is an Enterprise option.
+  AWS account, Honeycomb-managed or self-managed) is an Enterprise option.
 - Pricing is per event, not per byte, so the measured billing sizes don't apply. Only event and
   data-point counts are used, as the shared methodology requires.
 
 ## Estimate on the reference workload
 
-All figures are extrapolations of the Pro list rate. The workload is ~400× the Pro ceiling, so a
+All figures are extrapolations of the Pro list rate. The workload is ~37× (logs + metrics) to ~413× (with traces) the Pro ceiling, so a
 real deployment would be an Enterprise contract at an unpublished price. The page states this in
 the lead and next to every total.
 
@@ -116,12 +116,12 @@ between `## Cost comparison` and `## Qualitative differences`.
   - the legacy $1.30 rate and its 2026-12-31 grace period, in one sentence.
 - **`## What's included and what's billed separately`.**
   - Included: unlimited seats and querying; metric data points at 5 per event; 60-day event and
-    13-month metric retention.
+    13-month by default metric retention.
   - Plan limits: the Pro tier range, Free plan limits and the Enterprise base allowance.
   - Billed separately: Telemetry Pipeline (from $0.10/GB) and Enterprise add-ons.
   - Traces: every span is an event, priced in the with-traces figure.
 - **`## Cost comparison`.** The standard three-row table: logs + metrics ~$82,800 (60-day event
-  retention); with traces ~$930,300; ratio ~75× / ~846×.
+  retention); with traces ~$930,300 (60-day, Pro rate extrapolated); ratio ~75× / ~846×.
 - **`## Feature comparison`.** Condense the issue's research into four short subsections. Name
   each feature with its Micromegas status in one line. Keep sentences plain and avoid
   restating the cost figures.
@@ -130,14 +130,14 @@ between `## Cost comparison` and `## Qualitative differences`.
       Map, Canvas/Hexie/Goal Agents, AI tool connectors, Slack app, Frontend observability,
       Markers, Team query history UI, Live tail, Refinery, Telemetry Pipeline,
       Kubernetes/eBPF/CI-CD, Terraform provider);
-    - Micromegas cells link to the existing docs pages the issue cites (`admin/mcp.md`,
-      `query-guide/query-audit-log.md`, `admin/views-as-code.md`, the Grafana plugin) with
-      relative links, so `--strict` validates them.
+    - Micromegas cells link to the existing docs pages the issue cites (`../grafana/index.md`,
+      `../admin/mcp.md`, `../query-guide/query-audit-log.md`) with relative links, so `--strict`
+      validates them. The Terraform row links view sets to `../admin/views-as-code.md` and
+      screens to `../web-app/notebooks/screens-as-code.md`.
   - *Micromegas has a partial version*: bullets for cross-service tracing, heatmaps, comparing
     time ranges, freshness, OTLP over HTTP only, GDPR deletion, and SSO/tenancy. Link
-    `otlp/index.md`.
-  - *Comes from being a vendor*: compliance, support and training, nothing to operate (with
-    Private Cloud narrowing the data-ownership gap), free tier and ready-made dashboards.
+    `../otlp/index.md`.
+  - *Comes from being a vendor*: compliance, support and training, nothing to operate, free tier and ready-made dashboards.
   - *Where Micromegas is ahead*: full SQL with joins across signals, high volume with no
     sampling, high-frequency CPU tracing for games and native code, notebooks/Perfetto/3D map
     cells, retention bounded by object-storage cost, Apache-2.0 with no paid tier.
@@ -155,16 +155,18 @@ between `## Cost comparison` and `## Qualitative differences`.
     SLOs) and AI features, against a SQL lakehouse.
   - User access: unlimited seats on both sides, so seats are no differentiator.
   - Control and data ownership: Private Cloud runs single-tenant in your own AWS account, which
-    narrows the gap. It is an Enterprise option and is still operated by Honeycomb.
-- **`## Sources`.** The three pricing/docs URLs above, plus the plans comparison and
-  usage-calculation pages, then "Back to all SaaS vendor comparisons".
+    narrows the gap. It is an Enterprise option and can be Honeycomb-managed or self-managed in your own AWS account.
+- **`## Sources`.** Exactly four: honeycomb.io/pricing (plans and comparison table),
+  docs.honeycomb.io/get-started/honeycomb/2026-pro-plan-changes,
+  docs.honeycomb.io/get-started/manage-costs/how-honeycomb-calculates-usage and
+  honeycomb.io/platform/private-cloud; then "Back to all SaaS vendor comparisons".
 
 ### Hub `when-to-use/saas-vendors.md`
 
 - At a glance: insert a Honeycomb row in alphabetical position, between Grafana Cloud and New
   Relic:
   `| [Honeycomb](../cost-comparisons/honeycomb.md) | Per million events (metric data points
-  included per event) | ~$82,800 (60-day events, Pro rate extrapolated) | ~$930,300 | ~75× /
+  included per event) | ~$82,800 (60-day events, Pro rate extrapolated) | ~$930,300 (60-day, Pro rate extrapolated) | ~75× /
   ~846× |`
 - The note under the table: "Rates verified October 2026" becomes "Rates verified October 2026
   (Honeycomb December 2026)". Add one clause saying the Honeycomb figures extrapolate the Pro
@@ -176,8 +178,7 @@ between `## Cost comparison` and `## Qualitative differences`.
   - The logs + metrics range stays ~5.6× (Elastic) to ~82× (New Relic), since Honeycomb's
     ~75× falls inside it.
   - The with-traces range becomes ~48× (Elastic) to ~846× (Honeycomb).
-- `*Last reviewed: October 2026*` stays. Only the Honeycomb rates were checked now; the other
-  six were not re-verified, and the table note says so.
+- `*Last reviewed: October 2026*` stays.
 
 ### Other listings
 
@@ -186,8 +187,8 @@ between `## Cost comparison` and `## Qualitative differences`.
 - `welcome/public/llms.txt`: append a line after the Grafana Cloud entry, in the same gloss
   style: `[vs. Honeycomb](https://micromegas.info/docs/cost-comparisons/honeycomb/):
   ~$82,800/month for logs and metrics (60-day event retention, Pro rate extrapolated),
-  ~75× Micromegas; ~$930,300/month with traces, ~846×`.
-- `README.md` line 61: "six SaaS vendors" becomes "seven SaaS vendors".
+  ~75× Micromegas; ~$930,300/month with traces (60-day, Pro rate extrapolated), ~846×`.
+- `README.md` line 60: "six SaaS vendors" becomes "seven SaaS vendors".
 - `mkdocs/docs/when-to-use/index.md` line 182: add Honeycomb to the vendor list.
 
 ## Implementation Steps
@@ -196,10 +197,9 @@ between `## Cost comparison` and `## Qualitative differences`.
    **Estimate on the reference workload** as given.
 2. Edit `mkdocs/docs/when-to-use/saas-vendors.md`: the At a glance row, the table note,
    `description:`, the intro and the TL;DR.
-3. Edit `mkdocs/mkdocs.yml` (nav), `welcome/public/llms.txt`, `README.md` line 61 and
+3. Edit `mkdocs/mkdocs.yml` (nav), `welcome/public/llms.txt`, `README.md` line 60 and
    `mkdocs/docs/when-to-use/index.md` line 182.
-4. Run `mkdocs build --strict` from `mkdocs/`, then
-   `python3 -m pytest build/test_check_docs_site.py`. Grep the built
+4. Run `mkdocs build --strict` from `mkdocs/`. Grep the built
    `site/cost-comparisons/honeycomb/index.html`: its `<title>` must start with "Honeycomb Pricing
    and Cost Breakdown vs. Micromegas", and it must have a `<meta name="description">` tag.
 5. Grep the docs for leftover "six" vendor counts (`rg -n -i "six (saas |commercial )?vendors"
@@ -215,20 +215,6 @@ between `## Cost comparison` and `## Qualitative differences`.
 - `mkdocs/docs/when-to-use/index.md`
 - `CHANGELOG.md` (an Unreleased **Docs** entry; written by the `pr` stage)
 
-## Trade-offs
-
-- **Metrics as event-equivalents (max rule) vs. ignoring metrics.** Honeycomb publishes no
-  separate data-point rate; data points only come bundled at 5 per event. Leaving metrics out
-  would give ~$28,800, understating what a team would have to buy to send this workload's
-  metrics. Adding events and data-point equivalents together would double count, because one
-  tier covers both. The max rule matches how the tiers are sized.
-- **Extrapolated list rate vs. "n/a, Enterprise only".** Splunk shows n/a for traces because it
-  publishes no rate at all. Honeycomb publishes a linear per-event rate, which the methodology
-  says to use. The page labels the figure an extrapolation, because the tiers stop at 750M.
-- **One page with a feature section vs. a separate feature-comparison page.** The issue asks for
-  the gaps to sit next to the cost comparison. Keeping both on one page also keeps the
-  "<vendor> pricing" title intact for search.
-
 ## Documentation
 
 This change is documentation; the pages to touch are listed in **Files to Modify**.
@@ -237,24 +223,25 @@ This change is documentation; the pages to touch are listed in **Files to Modify
 
 No code changes, so no unit tests. `mkdocs build --strict` with anchor validation fails on
 broken relative links and anchors, which covers the new page's links to the hub and to the
-feature docs. The docs-site test and the "Build Docs" CI job's check 6 cover the new `llms.txt`
-URL.
+feature docs. The "Build Docs" CI job's check 6 (`python3 build/check_docs_site.py public_docs`)
+covers the new `llms.txt` URL.
 
 ## Manual Verification
 
 Rendered output has to be eyeballed:
 
-1. `cd mkdocs && python serve.py`. Expected: the `vs. SaaS Vendors` nav lists Honeycomb
-   between Grafana Cloud and New Relic.
-2. Open `/docs/cost-comparisons/honeycomb/`. Expected: the feature table renders with no
-   broken columns.
-3. Open `/docs/when-to-use/saas-vendors/`. Expected: the At a glance row links to the new page.
+1. `cd mkdocs && python serve.py`, then open
+   `http://localhost:8765/docs/cost-comparisons/honeycomb/`. Expected: the feature table
+   renders with no broken columns.
 
 ## Decisions
 
 - Honeycomb's rates were verified on 2026-12-17 during design. The other six vendors keep their
   October 2026 verification.
 - The headline uses the new $3.00 Pro rate, not the legacy $1.30 rate, which ends 2026-12-31.
+- Metrics are priced as event-equivalents, `max(events, points/5)`, neither ignored nor summed.
+- The linear Pro rate is extrapolated past 750M events rather than shown as n/a.
+- The feature comparison lives on the pricing page, not a separate page.
 
 ## Open Questions
 
