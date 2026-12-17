@@ -179,7 +179,7 @@ Micromegas keeps the history of many processes in a single store and makes it qu
 
 ## Commercial SaaS
 
-SaaS vendors bill on volume (hosts, GB ingested, spans), while Micromegas runs on your own object storage, so the comparison is a cost model rather than a feature list. The [vs. SaaS Vendors](saas-vendors.md) page works through the numbers for Datadog, Dynatrace, Elastic, Grafana Cloud, New Relic and Splunk, and states its [methodology](saas-vendors.md#methodology).
+SaaS vendors bill on volume (hosts, GB ingested, spans), while Micromegas runs on your own object storage, so the comparison is a cost model. The [vs. SaaS Vendors](saas-vendors.md) page works through the numbers for Datadog, Dynatrace, Elastic, Grafana Cloud, Honeycomb, New Relic and Splunk, and states its [methodology](saas-vendors.md#methodology).
 
 ## LLM agent tools
 
