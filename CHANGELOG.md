@@ -4,6 +4,7 @@ This file documents the historical progress of the Micromegas project. For curre
 
 ## Unreleased
 
+* **Docs:** Add a Honeycomb pricing page to the SaaS vendor comparisons (#1866). It prices the reference workload at the $3.00-per-million-event Pro rate, extrapolated past the 750M-event Pro ceiling, at ~$82,800/month for logs and metrics (metrics counted as event-equivalents at 5 data points per event) and ~$930,300/month with traces. It also has a feature comparison that states plainly which Honeycomb capabilities Micromegas lacks. Honeycomb is added to the hub's At a glance table and TL;DR, the nav, `llms.txt`, the README and the When to Use page. No SQL changes.
 * **Lakehouse:** A malformed timestamp argument to a table function (such as `view_partitions_for_insert_range`, `materialize_partitions` or `perfetto_trace_chunks`) now reports the rejected value and an example of the expected RFC 3339 format, instead of only chrono's `input contains invalid characters` (#1864). No SQL changes.
 * **Security:** Update semver in the JavaScript lockfiles and klauspost/compress in the Grafana plugin's Go module, clearing the open Dependabot alerts. No SQL changes.
 * **Security:** Bump `vite` to 8.3.7 in `analytics-web-app` and `welcome`, and to 7.3.8 in the `doc/*` projects (CVE-2026-140097). No SQL changes.

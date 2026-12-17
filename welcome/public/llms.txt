@@ -75,6 +75,7 @@ Site layout: `/` is the overview, `/docs/` the documentation, `/docs/blog/` the 
   - [vs. New Relic](https://micromegas.info/docs/cost-comparisons/newrelic/): ~$90,200/month for logs and metrics (30-day log retention), ~82× Micromegas; ~$216,500/month with traces, ~197×
   - [vs. Dynatrace](https://micromegas.info/docs/cost-comparisons/dynatrace/): ~$25,400/month for logs and monitoring (custom metrics excluded), ~23× Micromegas; ~$95,300/month with traces, ~87×
   - [vs. Grafana Cloud](https://micromegas.info/docs/cost-comparisons/grafana/): ~$25,400/month for logs and metrics (30-day log retention only), ~23× Micromegas; ~$183,000/month with traces, ~167×
+  - [vs. Honeycomb](https://micromegas.info/docs/cost-comparisons/honeycomb/): ~$82,800/month for logs and metrics (60-day event retention, Pro rate extrapolated), ~75× Micromegas; ~$930,300/month with traces (60-day, Pro rate extrapolated), ~846×
 
 ## Engineering blog
 

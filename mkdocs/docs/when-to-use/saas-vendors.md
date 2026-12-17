@@ -1,12 +1,12 @@
 ---
-description: Micromegas's self-hosted cost model compared with Datadog, Dynatrace, Elastic, Grafana Cloud, New Relic and Splunk on one workload measured on a production deployment, with a pricing page per vendor.
+description: Micromegas's self-hosted cost model compared with Datadog, Dynatrace, Elastic, Grafana Cloud, Honeycomb, New Relic and Splunk on one workload measured on a production deployment, with a pricing page per vendor.
 ---
 
 # Micromegas vs. SaaS Observability Vendors
 
-Micromegas runs on your own infrastructure, so its cost is the direct cost of the cloud services it uses rather than a per-GB, per-host or per-user price. This page explains that cost model, states the methodology shared by every estimate, and compares it with six commercial vendors on one reference workload.
+Micromegas runs on your own infrastructure, so its cost is the direct cost of the cloud services it uses rather than a per-GB, per-host or per-user price. This page explains that cost model, states the methodology shared by every estimate, and compares it with seven commercial vendors on one reference workload.
 
-**TL;DR:** on the reference workload (90-day retention, ~100 users) Micromegas costs about $1,100/month at a single cloud provider's public list prices, with all traces included. On logs and metrics alone, the six vendors range from ~5.6× (Elastic) to ~82× (New Relic). With traces priced wherever a vendor publishes a rate, the range is ~48× (Elastic) to ~532× (Datadog). All vendor numbers are estimates, not quotes.
+**TL;DR:** on the reference workload (90-day retention, ~100 users) Micromegas costs about $1,100/month at a single cloud provider's public list prices, with all traces included. On logs and metrics alone, the seven vendors range from ~5.6× (Elastic) to ~82× (New Relic). With traces priced wherever a vendor publishes a rate, the range is ~48× (Elastic) to ~846× (Honeycomb, extrapolating its Pro rate past the 750M-event ceiling). All vendor numbers are estimates, not quotes.
 
 *Last reviewed: October 2026*
 
@@ -20,10 +20,11 @@ Weighing self-hosted open-source tools rather than SaaS vendors? See [When to Us
 | [Dynatrace](../cost-comparisons/dynatrace.md) | Memory-hours of monitored hosts, per GiB of logs and spans (DPS rate card) | ~$25,400 (logs + monitoring, custom metrics excl.) | ~$95,300 | ~23× / ~87× |
 | [Elastic](../cost-comparisons/elastic.md) | Per GB ingested (volume-tiered), per GB-month retained | ~$6,200–$10,400 | ~$52,600–$56,800 | ~5.6–9.4× / ~48–52× |
 | [Grafana Cloud](../cost-comparisons/grafana.md) | Per 1,000 active series, per GB of logs and traces, per user | ~$25,400 (30-day logs) | ~$183,000 (30-day) | ~23× / ~167× |
+| [Honeycomb](../cost-comparisons/honeycomb.md) | Per million events (metric data points included per event) | ~$82,800 (60-day events, Pro rate extrapolated) | ~$930,300 (60-day, Pro rate extrapolated) | ~75× / ~846× |
 | [New Relic](../cost-comparisons/newrelic.md) | Per GB ingested, per user seat | ~$90,200 (30-day logs) | ~$216,500 | ~82× / ~197× |
 | [Splunk](../cost-comparisons/splunk.md) | Daily index volume, billed annually | ~$22,100–$24,400 (custom metrics excl.) | n/a (no published rate) | ~20–22× / — |
 
-Rates verified October 2026. The ratio column is logs + metrics / with traces. The Micromegas figure includes all traces. Datadog, Dynatrace and Splunk exclude custom metrics at the reference volume, and Splunk's trace cost is not estimated because no per-volume rate is published; see [Methodology](#methodology).
+Rates verified October 2026 (Honeycomb December 2026). The Honeycomb figures extrapolate its Pro list rate past the 750M-event ceiling. The ratio column is logs + metrics / with traces. The Micromegas figure includes all traces. Datadog, Dynatrace and Splunk exclude custom metrics at the reference volume, and Splunk's trace cost is not estimated because no per-volume rate is published; see [Methodology](#methodology).
 
 ## Cost Philosophy
 
