@@ -88,7 +88,7 @@ fn extract_elements_from_jsonb(jsonb_bytes: &[u8]) -> Result<Vec<Vec<u8>>, DataF
     })
 }
 
-fn empty_exec(projection: Option<&Vec<usize>>) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+fn empty_exec(projection: Option<&[usize]>) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
     let batch = RecordBatch::new_empty(output_schema());
     let source = MemorySourceConfig::try_new(
         &[vec![batch]],
@@ -202,7 +202,7 @@ impl TableProvider for JsonbArrayElementsTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

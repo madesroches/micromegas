@@ -1,9 +1,9 @@
 //! Regression tests pinning the planning assumptions ordered `GROUP BY` merges rely on.
 //!
 //! Given a scan that exposes one ordered plan partition per already-sorted file (files overlapping
-//! arbitrarily on the leading, non-temporal sort column), DataFusion 54.1 must plan an ordered
+//! arbitrarily on the leading, non-temporal sort column), DataFusion must plan an ordered
 //! `GROUP BY` merge query as a fully streaming pipeline: a k-way `SortPreservingMergeExec` over the
-//! file partitions, order-aware `AggregateExec`s (`ordering_mode=Sorted`), and **no** blocking
+//! file partitions, order-aware `AggregateExec`s (`group_clustering_mode=Full`), and **no** blocking
 //! `SortExec`. The negative controls below pin the three ways a view author (or a config change)
 //! can lose that property: not declaring the ordering, choosing `GROUP BY` keys the sort columns
 //! are not a prefix of, and writing an enrichment join with the ordered side on the build side.
@@ -102,7 +102,7 @@ impl TableProvider for PerFileOrderedProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -113,7 +113,7 @@ impl TableProvider for PerFileOrderedProvider {
         let source = Arc::new(ParquetSource::new(self.schema.clone()));
         let mut builder = FileScanConfigBuilder::new(object_store_url, source)
             .with_limit(limit)
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .with_file_groups(file_groups);
         if self.declare_ordering {
             builder = builder.with_output_ordering(vec![lex_ordering_name_time_bin(&self.schema)]);
@@ -142,7 +142,7 @@ fn streaming_merge_session(provider: PerFileOrderedProvider) -> SessionContext {
 
 /// The motivating aggregate-metrics merge query: group strictly by the two declared sort columns
 /// and carry `unit` through as `first_value` rather than as a third group key, so the aggregate gets
-/// the fully `Sorted` group mode. Verified to plan identically with `first_value(unit ORDER BY
+/// the `Full` group-clustering mode. Verified to plan identically with `first_value(unit ORDER BY
 /// time_bin)` and with a fuller measure set (`count`/`min`/`max`/`avg`/`sum`).
 const MERGE_QUERY: &str = "SELECT name, time_bin, first_value(unit) AS unit, sum(measure) AS total \
                            FROM source GROUP BY name, time_bin ORDER BY name, time_bin";
@@ -190,8 +190,8 @@ async fn ordered_group_by_over_per_file_scan_streams_end_to_end() {
     // accumulate every (name, time_bin) group for the whole range in memory, which is the failure
     // this plan exists to avoid.
     assert!(
-        plan_str.contains("ordering_mode=Sorted"),
-        "expected AggregateExec to report ordering_mode=Sorted, got:\n{plan_str}"
+        plan_str.contains("group_clustering_mode=Full"),
+        "expected AggregateExec to report group_clustering_mode=Full, got:\n{plan_str}"
     );
     // No round-robin fan-out: exactly k = 3 scan partitions feed the merge.
     assert!(
@@ -271,7 +271,7 @@ async fn group_by_keys_the_sort_columns_do_not_prefix_fall_back_to_blocking_sort
     )
     .await;
     assert!(
-        plan_str.contains("SortExec") && !plan_str.contains("ordering_mode=Sorted"),
+        plan_str.contains("SortExec") && !plan_str.contains("group_clustering_mode=Full"),
         "grouping by a non-prefix of the declared sort columns must not be mistaken for a \
          streaming shape, got:\n{plan_str}"
     );
@@ -283,7 +283,7 @@ async fn group_by_keys_the_sort_columns_do_not_prefix_fall_back_to_blocking_sort
     )
     .await;
     assert!(
-        !prefix_plan.contains("SortExec") && prefix_plan.contains("ordering_mode=Sorted"),
+        !prefix_plan.contains("SortExec") && prefix_plan.contains("group_clustering_mode=Full"),
         "grouping by a prefix of the declared sort columns must stream, got:\n{prefix_plan}"
     );
 }
@@ -292,7 +292,7 @@ async fn group_by_keys_the_sort_columns_do_not_prefix_fall_back_to_blocking_sort
 async fn extra_group_by_key_outside_the_sort_order_still_streams() {
     // Generality guard, not the shape the metrics view uses (it groups strictly by the two sort
     // columns and takes `first_value(unit)` -- see MERGE_QUERY). A view that does group by an extra
-    // key outside its sort order drops to `ordering_mode=PartiallySorted`, which still emits
+    // key outside its sort order drops to `group_clustering_mode=Partial`, which still emits
     // incrementally -- it holds only the groups for the current `(name, time_bin)` prefix value --
     // and needs no blocking sort. So declaring a short sort key does not force every group key
     // into it.
@@ -309,8 +309,8 @@ async fn extra_group_by_key_outside_the_sort_order_still_streams() {
         "must stay single-partition:\n{plan_str}"
     );
     assert!(
-        !plan_str.contains("SortExec") && plan_str.contains("ordering_mode=PartiallySorted"),
-        "an extra GROUP BY key outside the sort order must degrade to PartiallySorted, not to a \
+        !plan_str.contains("SortExec") && plan_str.contains("group_clustering_mode=Partial"),
+        "an extra GROUP BY key outside the sort order must degrade to Partial group clustering, not to a \
          blocking sort, got:\n{plan_str}"
     );
 }
@@ -355,14 +355,14 @@ async fn reversed_group_by_key_order_still_streams() {
         "must stay single-partition:\n{plan_str}"
     );
     assert!(
-        !plan_str.contains("SortExec") && plan_str.contains("ordering_mode=Sorted"),
+        !plan_str.contains("SortExec") && plan_str.contains("group_clustering_mode=Full"),
         "GROUP BY key order must not affect streaming, got:\n{plan_str}"
     );
 }
 
 #[tokio::test]
 async fn first_value_with_explicit_inner_order_by_still_streams() {
-    // `first_value(unit ORDER BY time_bin)` keeps ordering_mode=Sorted, just like the
+    // `first_value(unit ORDER BY time_bin)` keeps group_clustering_mode=Full, just like the
     // no-inner-ORDER-BY form MERGE_QUERY uses.
     let ctx = streaming_merge_session(PerFileOrderedProvider::new(3, true));
     let (plan, plan_str) = plan_string(
@@ -377,7 +377,7 @@ async fn first_value_with_explicit_inner_order_by_still_streams() {
         "must stay single-partition:\n{plan_str}"
     );
     assert!(
-        !plan_str.contains("SortExec") && plan_str.contains("ordering_mode=Sorted"),
+        !plan_str.contains("SortExec") && plan_str.contains("group_clustering_mode=Full"),
         "an order-sensitive aggregate argument whose ORDER BY does not extend past the declared \
          scan ordering must still stream, got:\n{plan_str}"
     );
@@ -403,7 +403,7 @@ async fn fuller_measure_set_still_streams() {
         "must stay single-partition:\n{plan_str}"
     );
     assert!(
-        !plan_str.contains("SortExec") && plan_str.contains("ordering_mode=Sorted"),
+        !plan_str.contains("SortExec") && plan_str.contains("group_clustering_mode=Full"),
         "a fuller measure set must plan identically to the single-sum shape, got:\n{plan_str}"
     );
 }

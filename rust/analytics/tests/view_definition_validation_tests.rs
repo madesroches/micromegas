@@ -754,3 +754,30 @@ fn parse_byte_size_rejects_bad_input() {
         assert!(parse_byte_size(bad).is_err(), "{bad:?} should be rejected");
     }
 }
+
+#[tokio::test]
+async fn contradictory_extract_filters_are_rejected() {
+    let lakehouse = make_offline_lakehouse_context().await;
+    let factory = Arc::new(make_base_factory(&lakehouse));
+    let d = def(
+        "my_view",
+        "SELECT date_bin('1 minute', time) as time_bin, \
+                arrow_cast(max(audience), 'Dictionary(Int32, Utf8)') as audience, \
+                count(*) as count \
+         FROM log_entries \
+         WHERE insert_time >= '{begin}' AND insert_time < '{end}' AND level > 5 AND level < 3 \
+         GROUP BY time_bin",
+        VALID_COUNT_SRC,
+        "SELECT time_bin, arrow_cast(max(audience), 'Dictionary(Int32, Utf8)') as audience, \
+                sum(count) as count \
+         FROM {source} GROUP BY time_bin",
+        2500,
+    );
+    let err = try_validate(&lakehouse, factory, &d)
+        .await
+        .expect_err("a contradictory extract can never produce a row");
+    assert!(
+        format!("{err:#}").contains("always returns no rows"),
+        "unexpected error: {err:#}"
+    );
+}

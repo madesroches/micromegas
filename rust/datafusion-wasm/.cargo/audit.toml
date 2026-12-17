@@ -11,14 +11,12 @@ ignore = [
     # drop-in and nothing to bump on our side. Remove when upstream drops it.
     "RUSTSEC-2024-0436",
 
-    # chrono 0.4.45 (RUSTSEC-2026-0543), chrono-tz 0.10.4 (RUSTSEC-2026-0555),
-    # humantime 2.3.0 (RUSTSEC-2026-0542): unmaintained, not vulnerabilities.
-    # All three come from the same upstream notice (chrono issue 1768) and no
-    # safe upgrade exists; arrow, parquet and datafusion expose chrono types in
+    # chrono 0.4.45 (RUSTSEC-2026-0543), chrono-tz 0.10.4 (RUSTSEC-2026-0555):
+    # unmaintained, not vulnerabilities. Both come from the same upstream
+    # notice (chrono issue 1768) and no safe upgrade exists; arrow, parquet and datafusion expose chrono types in
     # their public APIs. Remove once those upstreams drop chrono.
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
-    "RUSTSEC-2026-0542",
 
     # pin-utils 0.1.0 (RUSTSEC-2026-0441): unmaintained, not a vulnerability.
     # Pulled transitively by the futures stack; nothing to bump on our side.

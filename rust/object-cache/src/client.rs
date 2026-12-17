@@ -736,6 +736,7 @@ fn stream_get_result(
         meta,
         range,
         attributes: Attributes::default(),
+        extensions: Default::default(),
     }
 }
 
@@ -858,6 +859,7 @@ fn build_get_result(
         meta,
         range,
         attributes: Attributes::default(),
+        extensions: Default::default(),
     }
 }
 

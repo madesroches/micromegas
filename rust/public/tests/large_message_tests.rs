@@ -73,7 +73,7 @@ impl FlightService for LargeResponseFlightService {
         let batch = Self::make_large_batch();
         let schema = batch.schema();
 
-        let all_data = arrow_flight::utils::batches_to_flight_data(schema.as_ref(), vec![batch])
+        let all_data = arrow_flight::utils::batches_to_flight_data(schema.as_ref(), [&batch])
             .map_err(|e| Status::internal(format!("{e}")))?;
 
         let stream = futures::stream::iter(all_data.into_iter().map(Ok));

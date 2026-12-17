@@ -27,8 +27,8 @@ const COUNT_SRC_QUERY: &str = r#"
 // `process_id` can still span two audiences, so grouping on it too keeps those rows separate
 // instead of letting `max(audience)` collapse them into one mislabelled row. It does **not**
 // join the declared `with_merge_sort_order` columns below -- see that builder's doc comment
-// for why an extra, unordered `GROUP BY` key degrades the merge query's `InputOrderMode` to
-// `PartiallySorted` rather than blocking streaming aggregation outright.
+// for why an extra, unordered `GROUP BY` key degrades the merge query's aggregate
+// group-clustering mode to partial rather than blocking streaming aggregation outright.
 const EXTRACT_QUERY: &str = r#"
         SELECT date_bin('1 minute', time) as time_bin,
                process_id,

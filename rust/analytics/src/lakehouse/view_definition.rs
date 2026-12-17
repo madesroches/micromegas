@@ -577,22 +577,33 @@ pub async fn validate_view_definition(
     check_schema_agrees(&schema, merge_df.schema().as_arrow())?;
 
     // The `{begin}`/`{end}`-substituted extract/count query texts the checks below all plan
-    // against. A zero-width range is enough -- these builds are never executed.
+    // against. The range must not be zero-width: `x >= c AND x < c` folds to an empty relation, which hides the real plan from the sort check. These builds are never executed.
     let now = Utc::now();
     let now_str = now.to_rfc3339();
+    let later = now + chrono::TimeDelta::seconds(1);
+    let later_str = later.to_rfc3339();
     let extract_sql = def
         .extract_query
         .replace("{begin}", &now_str)
-        .replace("{end}", &now_str);
+        .replace("{end}", &later_str);
     let count_sql = def
         .count_src_query
         .replace("{begin}", &now_str)
-        .replace("{end}", &now_str);
+        .replace("{end}", &later_str);
 
     let extract_df = full_ctx
         .sql_with_options(&extract_sql, guarded_sql_options())
         .await
         .with_context(|| format!("planning extract_query for '{}'", def.view_set_name))?;
+    if let datafusion::logical_expr::LogicalPlan::EmptyRelation(empty) =
+        extract_df.clone().into_optimized_plan()?
+        && !empty.produce_one_row
+    {
+        anyhow::bail!(
+            "'{}': extract_query always returns no rows (its filters are contradictory)",
+            def.view_set_name
+        );
+    }
     let count_df = full_ctx
         .sql_with_options(&count_sql, guarded_sql_options())
         .await
@@ -671,7 +682,7 @@ pub async fn validate_view_definition(
             extract_df_for_sort,
             Some(&scan_columns),
             &subject,
-            TimeRange::new(now, now),
+            TimeRange::new(now, later),
         )
         .await
         .with_context(|| {

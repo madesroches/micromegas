@@ -1173,6 +1173,7 @@ async fn fulfilled_blocks_dont_pin_the_run_buffer() {
                 meta,
                 range,
                 attributes: object_store::Attributes::default(),
+                extensions: Default::default(),
             })
         }
 

@@ -114,7 +114,7 @@ fn plan_with(
         schema(),
         make_reader_factory(cache.clone()),
         state,
-        projection.as_ref(),
+        projection.as_deref(),
         &[],
         None,
         Arc::new(partitions),
