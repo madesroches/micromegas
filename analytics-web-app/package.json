@@ -87,7 +87,7 @@
     "source-map-js": "^1.2.2",
     "typescript": "^5.4.0",
     "typescript-eslint": "^8.66.0",
-    "vite": "^8.1.6",
+    "vite": "^8.3.7",
     "vitest": "4.1.12"
   },
   "packageManager": "yarn@4.14.1"
