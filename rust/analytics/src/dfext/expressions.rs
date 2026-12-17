@@ -46,8 +46,11 @@ pub fn exp_to_f64(expr: &Expr) -> datafusion::error::Result<f64> {
 pub fn exp_to_timestamp(expr: &Expr) -> datafusion::error::Result<DateTime<Utc>> {
     match simplify_exp(expr)? {
         Expr::Literal(ScalarValue::Utf8(Some(string)), _metadata) => {
-            let ts = chrono::DateTime::parse_from_rfc3339(&string)
-                .map_err(|e| DataFusionError::External(e.into()))?;
+            let ts = chrono::DateTime::parse_from_rfc3339(&string).map_err(|e| {
+                DataFusionError::Plan(format!(
+                    "'{string}' is not an RFC 3339 timestamp (expected e.g. '2026-12-16T00:00:00Z'): {e}"
+                ))
+            })?;
             Ok(ts.into())
         }
         Expr::Literal(ScalarValue::TimestampNanosecond(Some(ns), timezone), _metadata) => {
