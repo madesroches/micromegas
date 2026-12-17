@@ -82,24 +82,31 @@ the workspace builds, clippy passes with `-D warnings`, the `analytics` test sui
 ## Design
 A dependency bump plus mechanical API fixes. The only non-mechanical change is item 6.
 
-**Empty-plan ordering (item 6).** In `assert_ordering_satisfied`, treat a plan whose root is
-`EmptyExec` as satisfying any ordering:
+**Validation range and empty extracts (item 6).** `assert_ordering_satisfied` stays as it is.
+Instead, `validate_view_definition` (`view_definition.rs:579-590,674`) plans against a
+non-degenerate range, `[now, now + 1s)`, for the `{begin}`/`{end}` substitution of both the
+extract and count queries and for the `plan_sorted_extract` insert range. An ordinary
+`insert_time >= '{begin}' AND insert_time < '{end}'` filter then no longer folds, so the sort
+check sees the real plan. Validation still only plans and never executes, and the offline
+validation tests pass with the wider range (checked in the spike).
+
+Once the range is non-degenerate, an extract that the optimizer still reduces to an empty relation
+is the author's own doing (contradictory filters), and the view could never materialize a row.
+Validation rejects it. Right after planning `extract_df`, check the optimized logical plan for
+every view, whether or not it declares `merge_sort_order`:
 
 ```rust
-let ordering_satisfied = plan.is::<EmptyExec>()
-    || plan
-        .properties()
-        .equivalence_properties()
-        .ordering_satisfy(lex)
-        .with_context(|| format!("checking {label} plan output ordering"))?;
+if let LogicalPlan::EmptyRelation(empty) = extract_df.clone().into_optimized_plan()?
+    && !empty.produce_one_row
+{
+    anyhow::bail!(
+        "'{}': extract_query always returns no rows (its filters are contradictory)",
+        def.view_set_name
+    );
+}
 ```
 
-The check lives in the shared assertion, so it also covers the extract and merge paths
-(`sql_partition_spec.rs`, `merge.rs`) if the optimizer ever proves one of those empty, for example
-when a user's filter is self-contradictory. `scan_cost.rs:196` already special-cases `EmptyExec`
-the same way. `make_lex_ordering` still runs first, so validation still rejects a declared sort
-column missing from the extract's schema, which is the author-reachable failure the check exists
-for.
+This runs the logical optimizer only. It doesn't plan physically, so it triggers no scans.
 
 The SQL surface is unchanged. No view schema, UDF or UDTF signature is touched. `SCHEMA_VERSION`
 and `partition_format_version` stay as they are: the arrow 59→60 crossing keeps the existing
@@ -119,16 +126,17 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
    and the four `partitioned_execution_plan.rs` helper functions. Apply the call-site fixes from
    item 3.
 4. **Flight test**: `public/tests/large_message_tests.rs:76` per item 4.
-5. **Empty-plan ordering**: apply the Design change in
-   `rust/analytics/src/lakehouse/partitioned_execution_plan.rs`. Add no-DB tests in the existing
-   `rust/analytics/tests/sql_partition_spec_sort_order_tests.rs` that call
-   `micromegas_analytics::lakehouse::partitioned_execution_plan::assert_ordering_satisfied`
-   directly: one passes an `EmptyExec` with a non-empty column list and expects acceptance; the
-   other passes a `MemorySourceConfig`-backed `DataSourceExec` over a non-empty batch with no
-   declared ordering and expects rejection (precedent: `limit_pushdown_tests.rs`). The seeded `log_stats` validation test pins the original
-   failure end to end. Also update the doc comment on `assert_ordering_satisfied` (it says it bails
-   unless the plan's ordering satisfies the declared columns) to note that an empty plan trivially
-   satisfies any ordering, e.g. when contradictory-range folding empties it.
+5. **Validation range and empty extracts**: apply the Design change in
+   `rust/analytics/src/lakehouse/view_definition.rs`, and update the "A zero-width range is
+   enough" comment at line 580 (zero width now folds to empty). The seeded `log_stats` validation
+   test pins the original failure end to end. Add a no-DB test in
+   `rust/analytics/tests/view_definition_validation_tests.rs` (same `def`/`try_validate` helpers as
+   its neighbors): an otherwise valid definition whose extract adds `AND level > 5 AND level < 3`
+   is rejected with the "always returns no rows" error. In
+   `rust/analytics/tests/log_stats_ordering_tests.rs`,
+   `log_stats_extract_query_still_plans_through_the_sort_applying_helper` substitutes
+   `{begin}`/`{end}` with the same instant and fails for the same reason. Substitute its existing
+   one-hour `insert_range` instead.
 6. **Plan-display assertions**: in the three test files from item 5, replace
    `ordering_mode=Sorted` with `group_clustering_mode=Full` and `ordering_mode=PartiallySorted`
    with `group_clustering_mode=Partial`, including their doc comments. Also reword the bare `Sorted`/`PartiallySorted` mentions in
@@ -161,8 +169,9 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
     test-local view, `#[ignore]` live-DB, so CI won't catch drift) follows the same decision:
     unchanged if the old bytes are preserved, updated to the new bytes if the cutover is accepted.
 12. **CHANGELOG** (handled by the `pr` stage): one `**Dependencies:**` bullet under `## Unreleased`
-    naming the version moves, the validation fix for sorted materialized views, and "No SQL
-    changes", plus a **Minor breaking change** clause: the `arrow`, `arrow_flight`, `datafusion`
+    naming the version moves and the validation fix for sorted materialized views. It also says
+    that `CREATE MATERIALIZED VIEW` now rejects an extract query whose filters are contradictory
+    (it could never produce a row), and otherwise states "No SQL changes". Add a **Minor breaking change** clause: the `arrow`, `arrow_flight`, `datafusion`
     and `object_store` re-exports in `rust/public/src/lib.rs` move major versions,
     `TableProvider::scan` implementations take `Option<&[usize]>`, and `GetResult` literals need
     the new `extensions` field (object_store 0.14).
@@ -180,12 +189,13 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
   perfetto_trace_execution_plan, view_partitions_table_function, process_spans_table_function,
   parse_block_table_function, list_view_set_definitions_table_function, materialized_view,
   list_audience_grants_table_function, check_view_merge_table_function, list_view_sets_table_function,
-  list_partitions_table_function, list_query_denials_table_function, log_stats_view, sql_batch_view}.rs`,
+  list_partitions_table_function, list_query_denials_table_function, log_stats_view, sql_batch_view,
+  view_definition}.rs`,
   `rust/analytics/src/dfext/log_stream_table_provider.rs`
 - `rust/public/src/servers/deployment_notes_table_function.rs`
 - Tests: `rust/analytics/tests/{ordered_aggregation_spike_tests, limit_pushdown_tests,
   scan_cost_tests, expand_histogram_tests, log_stats_ordering_tests,
-  sql_batch_view_merge_ordering_tests, sql_partition_spec_sort_order_tests, sql_view_test}.rs`,
+  sql_batch_view_merge_ordering_tests, view_definition_validation_tests, sql_view_test}.rs`,
   `rust/public/tests/large_message_tests.rs`
 - `CHANGELOG.md`
 
@@ -218,8 +228,7 @@ Expected: all queries succeed with no parquet footer or metadata errors in `/tmp
 `log_stats` hash stability is covered by step 11.
 
 ## Decisions
-- Fix item 6 in `assert_ordering_satisfied`, not by widening the validation range (a real range would plan source scans, triggering JIT partition work and DB access).
-- Match `EmptyExec`, not zero-row statistics (mirrors `scan_cost.rs`).
+- User decision: don't accept a DDL whose extract is trivially empty. Fix item 6 by giving validation a non-degenerate range rather than exempting `EmptyExec` from `assert_ordering_satisfied`, and reject (not just warn) an extract that still optimizes to an empty relation.
 - Pin arrow/parquet `60.2` and object_store `0.14.3`, the resolved versions, not the `60.1` / `0.14.2` floors.
 
 ## Open Questions
