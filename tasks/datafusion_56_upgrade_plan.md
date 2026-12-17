@@ -73,7 +73,7 @@ breakage below was actually seen, not guessed from the changelog.
 
 Upgrade-guide items checked and found not to apply: the MSRV of 1.95 (the pinned toolchain is
 newer), deprecated `supports_limit_pushdown` (not overridden here), `date_bin` rejecting
-non-positive strides (every in-tree stride is a positive literal), `map_extract`/`element_at`,
+non-positive strides (every in-tree stride is positive), `map_extract`/`element_at`,
 `floor`/`ceil`, `DescribeTable`, the statistics-provider deprecations and session time zones for
 mixed timestamp operations (every in-tree timestamp is UTC-tagged). With the fixes above applied,
 the workspace builds, clippy passes with `-D warnings`, the `analytics` test suite passes and
@@ -87,7 +87,11 @@ A dependency bump plus mechanical API fixes. The only non-mechanical change is i
 
 ```rust
 let ordering_satisfied = plan.is::<EmptyExec>()
-    || plan.properties().equivalence_properties().ordering_satisfy(lex)?;
+    || plan
+        .properties()
+        .equivalence_properties()
+        .ordering_satisfy(lex)
+        .with_context(|| format!("checking {label} plan output ordering"))?;
 ```
 
 A plan that emits no rows is trivially ordered, so recording a `sort_order` for it is still
@@ -100,9 +104,9 @@ for. `DataFrame::sort` still fails earlier on unknown columns too.
 
 The SQL surface is unchanged. No view schema, UDF or UDTF signature is touched. `SCHEMA_VERSION`
 and `partition_format_version` stay as they are: the arrow 59→60 crossing keeps the existing
-parquet footer readable. That is the precedent set by the 55.1 bump, whose metadata-load path is
-covered by `partition_metadata` tests. Run the integration check in Testing Strategy to confirm
-it.
+parquet footer readable. Commit 084df5535 (the DataFusion 55.1 / arrow 59 bump) is the precedent
+for leaving `partition_format_version` unchanged. The `partition_metadata` tests cover the
+metadata load path only; the cross-version check is the procedure in Manual Verification.
 
 ## Implementation Steps
 1. **Main workspace versions** (`rust/Cargo.toml`): `arrow`, `arrow-flight`, `arrow-ipc` and
@@ -117,10 +121,10 @@ it.
    item 3.
 4. **Flight test**: `public/tests/large_message_tests.rs:76` per item 4.
 5. **Empty-plan ordering**: apply the Design change in
-   `rust/analytics/src/lakehouse/partitioned_execution_plan.rs`. Add a no-DB unit test next to the
-   existing ordering tests: `assert_ordering_satisfied` accepts an `EmptyExec` for a non-empty
-   column list, and still rejects an unsorted non-empty plan (for example a `MemorySourceConfig`
-   exec with no declared ordering). The seeded `log_stats` validation test pins the original
+   `rust/analytics/src/lakehouse/partitioned_execution_plan.rs`. Add no-DB tests of `plan_sorted_extract` in the new
+   `rust/analytics/tests/sql_partition_spec_sort_order_tests.rs`: it accepts an `EmptyExec` plan
+   for a non-empty column list, and the "rejects" case uses a `MemorySourceConfig` exec over a
+   non-empty batch with no declared ordering (precedent: `limit_pushdown_tests.rs`). The seeded `log_stats` validation test pins the original
    failure end to end.
 6. **Plan-display assertions**: in the three test files from item 5, replace
    `ordering_mode=Sorted` with `group_clustering_mode=Full` and `ordering_mode=PartiallySorted`
@@ -131,21 +135,23 @@ it.
    `parking_lot_core`, `spin`, `zstd` and `zstd-safe` under a comment naming arrow 60 /
    object_store 0.14 / DataFusion 56 as the source. Remove `wasm-streams`, and narrow the
    `reqwest` comment to `oauth2` alone. Re-run `cargo deny check` for both trees and adjust if the
-   wasm tree reports differently.
+   wasm tree reports differently. In `rust/.cargo/audit.toml`, delete the `RUSTSEC-2026-0194` and
+   `RUSTSEC-2026-0195` ignores (quick-xml 0.39.4 via object_store 0.13.2) and their comment block,
+   since the bump resolves quick-xml 0.42.0, then confirm `cargo audit` passes.
 9. **datafusion-wasm** (`rust/datafusion-wasm/Cargo.toml`): `arrow = "60.2"`, `datafusion =
    "56.0"`, then `cargo update -p datafusion -p arrow` in that directory. Run
    `python3 build/check_wasm_deps.py` from the repo root. Regenerate the checked-in bindings
    (`python3 build.py` in `rust/datafusion-wasm/`) and confirm `python3 build.py --check` passes.
 10. **CI mirror**: `cargo fmt`, `python3 build/rust_ci.py native` and `python3 build/rust_ci.py wasm`.
-11. **CHANGELOG** (handled by the `pr` stage): one `**Build:**` bullet under `## Unreleased` naming
-    the version moves, the validation fix for sorted materialized views, and "No SQL changes",
-    plus a **Minor breaking change** clause: `TableProvider::scan` implementations in
-    `micromegas-datafusion-extensions`/`micromegas-analytics` take `Option<&[usize]>` (that is
-    DataFusion's own break, surfaced through the re-exported types), and the arrow-flight feature
-    is renamed.
+11. **CHANGELOG** (handled by the `pr` stage): one `**Dependencies:**` bullet under `## Unreleased`
+    naming the version moves, the validation fix for sorted materialized views, and "No SQL
+    changes", plus a **Minor breaking change** clause: the `arrow`, `arrow_flight`, `datafusion`
+    and `object_store` re-exports in `rust/public/src/lib.rs` move major versions,
+    `TableProvider::scan` implementations take `Option<&[usize]>`, and `GetResult` literals need
+    the new `extensions` field (object_store 0.14).
 
 ## Files to Modify
-- `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/deny.toml`
+- `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/deny.toml`, `rust/.cargo/audit.toml`
 - `rust/datafusion-wasm/Cargo.toml`, `rust/datafusion-wasm/Cargo.lock`
 - `analytics-web-app/src/lib/datafusion-wasm/**` (regenerated, only if they drift)
 - `rust/object-cache/src/client.rs`, `rust/object-cache/src/l1_store.rs`,
@@ -162,22 +168,8 @@ it.
 - Tests: `rust/analytics/tests/{ordered_aggregation_spike_tests, limit_pushdown_tests,
   scan_cost_tests, expand_histogram_tests, log_stats_ordering_tests,
   sql_batch_view_merge_ordering_tests}.rs`, `rust/public/tests/large_message_tests.rs`
+- New test: `rust/analytics/tests/sql_partition_spec_sort_order_tests.rs`
 - `CHANGELOG.md`
-
-## Trade-offs
-- **Where to fix item 6.** Alternatives were a non-degenerate validation range (for example
-  `[now - 1s, now)`) or leaving the extract filter unfolded. A real range turns validation into
-  real planning of source scans, which can trigger JIT partition work and database access. The
-  degenerate range exists to avoid exactly that. Fixing the shared assertion is one line, keeps
-  validation cheap, and also makes the extract and merge paths robust to optimizer-proven
-  emptiness.
-- **Matching `EmptyExec` vs. checking exact zero-row statistics.** Matching `EmptyExec` mirrors
-  `scan_cost.rs` and is the shape the optimizer actually produces. Statistics-based detection is
-  broader, but nothing here needs it.
-- **jsonb stays on 0.5.** It has no arrow/datafusion coupling, so moving to 0.6 is an independent
-  change and is left out of this bump.
-- **arrow 60.2 rather than the 60.1 floor.** It is the version Cargo resolves anyway, and the
-  manifest then states what is actually locked.
 
 ## Documentation
 No mkdocs page names DataFusion internals or the aggregate display strings. The README's
@@ -192,13 +184,27 @@ are. CHANGELOG entry per step 11.
   `seeded_log_stats_definition_passes_validation`, which reproduces the real breakage.
 - `python3 build/rust_ci.py native` / `wasm`: fmt, clippy, machete, audit, deny (both trees), the
   wasm-deps version sync, and the bindings freshness check.
-- Python integration tests against a local stack (`local_test_env/ai_scripts/start_services.py`,
-  then the `python/micromegas` test suite, in particular `test_blocks_query` and
-  `test_ddl_materialized_view`). They catch parquet-footer and metadata incompatibilities in
-  partitions written by the previous arrow version, plus end-to-end `CREATE MATERIALIZED VIEW`
-  with `merge_sort_order`. Fakes cannot reproduce either.
+- Cross-version partition check against a live stack: see Manual Verification.
+
+## Manual Verification
+Needs a live stack with partitions written by the pre-bump build, so it is not automated.
+1. On `main` (pre-bump build), start the stack: `python3 local_test_env/ai_scripts/start_services.py`.
+2. Ingest and materialize data by running the `python/micromegas` test suite (poetry venv), then
+   wait for the maintenance daemon to materialize views.
+3. Stop services with `python3 local_test_env/ai_scripts/stop_services.py`. It only kills the
+   processes and removes `/tmp` logs; it does not touch Postgres or object storage, so do not
+   wipe either.
+4. Check out the bumped branch and restart with `start_services.py`.
+5. Query the old partitions: `micromegas-query "SELECT * FROM blocks LIMIT 5"`,
+   `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`, and a
+   materialized view such as `log_stats`. Then re-run `test_blocks_query` and
+   `test_ddl_materialized_view`.
+Expected: all queries succeed with no parquet footer or metadata errors in `/tmp/analytics.log`.
 
 ## Decisions
+- Fix item 6 in `assert_ordering_satisfied`, not by widening the validation range (a real range would plan source scans, triggering JIT partition work and DB access).
+- Match `EmptyExec`, not zero-row statistics (mirrors `scan_cost.rs`).
+- Pin arrow/parquet `60.2`, the resolved version, not the `60.1` floor.
 
 ## Open Questions
 None.
