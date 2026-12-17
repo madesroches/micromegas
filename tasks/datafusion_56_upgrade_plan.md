@@ -34,7 +34,7 @@ breakage below was actually seen, not guessed from the changelog.
    `rust/object-cache/src/l1_store.rs:168` and `rust/object-cache/tests/range_cache_tests.rs:1169`
    no longer compile.
 3. **`TableProvider::scan`**: `projection` changed from `Option<&Vec<usize>>` to
-   `Option<&[usize]>`. That affects 26 signatures across `datafusion-extensions`, `analytics`,
+   `Option<&[usize]>`. That affects 25 signatures across `datafusion-extensions`, `analytics`,
    `public` and the analytics tests. Most are a type change only. The
    `projection.cloned()` calls at `rust/analytics/src/lakehouse/partitioned_execution_plan.rs:423,471`
    and `rust/analytics/tests/ordered_aggregation_spike_tests.rs:116` become
@@ -126,10 +126,14 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
    directly: one passes an `EmptyExec` with a non-empty column list and expects acceptance; the
    other passes a `MemorySourceConfig`-backed `DataSourceExec` over a non-empty batch with no
    declared ordering and expects rejection (precedent: `limit_pushdown_tests.rs`). The seeded `log_stats` validation test pins the original
-   failure end to end.
+   failure end to end. Also update the doc comment on `assert_ordering_satisfied` (it says it bails
+   unless the plan's ordering satisfies the declared columns) to note that an empty plan trivially
+   satisfies any ordering, e.g. when contradictory-range folding empties it.
 6. **Plan-display assertions**: in the three test files from item 5, replace
    `ordering_mode=Sorted` with `group_clustering_mode=Full` and `ordering_mode=PartiallySorted`
-   with `group_clustering_mode=Partial`, including their doc comments. Also reword the doc comment at
+   with `group_clustering_mode=Partial`, including their doc comments. Also reword the bare `Sorted`/`PartiallySorted` mentions in
+   comments and assertion messages (e.g. `log_stats_ordering_tests.rs:150,157`,
+   `ordered_aggregation_spike_tests.rs:145,313`) as `Full`/`Partial` group clustering. Also reword the doc comment at
    `ordered_aggregation_spike_tests.rs:4` so it no longer names a DataFusion version.
 7. **Stale comments**: in the files from item 8, reword `InputOrderMode`/`PartiallySorted` as the
    aggregate's group-clustering mode degrading to partial.
@@ -196,15 +200,24 @@ are. CHANGELOG entry per step 11.
 Needs a live stack with partitions written by the pre-bump build, so it is not automated.
 1. On `main` (pre-bump build), start the stack: `python3 local_test_env/ai_scripts/start_services.py`.
 2. Let the services run so self-telemetry is ingested and the daemon materializes `log_stats`.
+   Record `SELECT view_set_name, file_schema_hash, count(*) FROM list_partitions() WHERE
+   view_set_name = 'log_stats' GROUP BY 1, 2` and `SELECT current_schema_hash FROM
+   list_view_sets() WHERE view_set_name = 'log_stats'`.
 3. Stop services with `python3 local_test_env/ai_scripts/stop_services.py`. It only kills the
    processes and removes `/tmp` logs; it does not touch Postgres or object storage, so do not
    wipe either.
-4. Check out the bumped branch and restart with `start_services.py`.
+4. Check out the bumped branch and restart with `start_services.py`. Re-run both queries from
+   step 2.
 5. Query the old partitions: `micromegas-query "SELECT * FROM blocks LIMIT 5"`,
    `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`, and the
    materialized `log_stats` view. Optionally re-run `test_blocks_query` and
    `test_ddl_materialized_view` as a new-build DDL check only.
+6. Run `cargo test -p micromegas-analytics --test sql_view_test -- --ignored` from `rust/` against
+   the live stack (`MICROMEGAS_SQL_CONNECTION_STRING` and `MICROMEGAS_OBJECT_STORE_URI` set); it
+   pins the `log_stats` hash value.
 Expected: all queries succeed with no parquet footer or metadata errors in `/tmp/analytics.log`.
+`current_schema_hash` is identical before and after, and the pre-bump `log_stats` partitions are
+still listed with that same `file_schema_hash` (not replaced by a new one).
 
 ## Decisions
 - Fix item 6 in `assert_ordering_satisfied`, not by widening the validation range (a real range would plan source scans, triggering JIT partition work and DB access).
