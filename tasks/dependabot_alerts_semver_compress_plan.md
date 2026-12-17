@@ -1,7 +1,7 @@
 # Dependabot Alerts: semver, klauspost/compress, rsa Plan
 
 ## Overview
-Eight alerts are open (751, 755, 758, 761 to 765), for three advisories. Seven are fixable by in-range lockfile updates: `semver` (ReDoS in range parsing) in six yarn lockfiles and `github.com/klauspost/compress` (zstd panic on two-block frames) in the Grafana plugin's Go module. The eighth, `rsa` (alert 751), is still blocked upstream and stays open. The plan fixes the seven and leaves `rsa` open and documented, as the previous plan did.
+Eight alerts are open (751, 755, 758, 761 to 765), for three advisories. Seven are fixable by in-range lockfile updates: `semver` (ReDoS in range parsing) in six yarn lockfiles (root, `welcome`, the three `doc/*` projects and `analytics-web-app`) and `github.com/klauspost/compress` (zstd panic on two-block frames) in the Grafana plugin's Go module. The eighth, `rsa` (alert 751), is still blocked upstream and stays open. The plan fixes the seven and leaves `rsa` open and documented, as the previous plan did.
 
 ## Current State (alerts as of 2026-12-17)
 
@@ -28,7 +28,7 @@ Unchanged from the previous plan (`tasks/completed/dependabot_alerts_glob_rsa_pl
 ## Design
 
 ### semver
-Run `yarn up -R semver` in each of the six lockfile roots (root, `welcome`, and the three `doc/*` projects; the root lockfile covers both alerts 758 and 765). `-R` re-resolves within the existing ranges, so only `yarn.lock` files change. Afterwards `yarn why semver` should show only 6.3.2 and 7.8.6 (root) and 7.8.6 (others). If a project still holds a stale entry because a consumer's range excludes the patched version, add a targeted resolution for that range, following the existing precedent in the root `resolutions` block.
+Run `yarn up -R semver` in each of the six lockfile roots (root, `welcome`, the three `doc/*` projects, and `analytics-web-app`, a separate yarn project with its own lockfile; the root lockfile covers both alerts 758 and 765). `-R` re-resolves within the existing ranges, so only `yarn.lock` files change. Afterwards `yarn why semver` should show only 6.3.2 and 7.8.6 (root, `analytics-web-app`) and 7.8.6 (others). If a project still holds a stale entry because a consumer's range excludes the patched version, add a targeted resolution for that range, following the existing precedent in the root `resolutions` block.
 
 ### klauspost/compress
 In `grafana/`, run `go get github.com/klauspost/compress@v1.20.5` followed by `go mod tidy`. Keep it as an indirect requirement; `go.mod` and `go.sum` are the only changes.
@@ -37,9 +37,9 @@ In `grafana/`, run `go get github.com/klauspost/compress@v1.20.5` followed by `g
 Leave open. Re-check `openidconnect` on crates.io when implementing: if a release requiring `rsa ^0.10` exists by then, fold the `openidconnect` and `jsonwebtoken` bump, plus the direct `rsa` dependency (`rust/Cargo.toml:90`), into this change and drop the `audit.toml` ignores it clears. Otherwise do not use a git dependency or `[patch]`, and do not dismiss the alert.
 
 ## Implementation Steps
-1. Work on the existing `dependabot` branch (never `main`).
+1. Work on the existing `dependabot-alerts-semver-compress` branch (never `main`).
 2. Root: `yarn up -R semver`, then `yarn why semver`.
-3. `welcome`, `doc/unified-observability-for-games`, `doc/notebooks`, `doc/intro-micromegas`: the same command in each.
+3. `welcome`, `doc/unified-observability-for-games`, `doc/notebooks`, `doc/intro-micromegas`, `analytics-web-app`: the same command in each.
 4. `grafana/`: `go get github.com/klauspost/compress@v1.20.5 && go mod tidy`.
 5. Re-check upstream `openidconnect` for an `rsa ^0.10` release (see rsa above).
 6. `CHANGELOG.md`, under Unreleased: `**Security:** Update semver in the JavaScript lockfiles and klauspost/compress in the Grafana plugin's Go module, clearing the open Dependabot alerts. No SQL changes.`
@@ -52,6 +52,7 @@ Leave open. Re-check `openidconnect` on crates.io when implementing: if a releas
 - `doc/unified-observability-for-games/yarn.lock`
 - `doc/notebooks/yarn.lock`
 - `doc/intro-micromegas/yarn.lock`
+- `analytics-web-app/yarn.lock`
 - `grafana/go.mod`, `grafana/go.sum`
 - `CHANGELOG.md`
 
@@ -68,8 +69,8 @@ Leave open. Re-check `openidconnect` on crates.io when implementing: if a releas
 
 ## Testing Strategy
 No new automated tests: dependency refreshes only, and the existing suites and builds exercise them.
-- `yarn install --immutable` in each of the five JS roots, to confirm lockfile consistency.
+- `yarn install --immutable` in each of the six JS roots (root, `welcome`, three `doc/*`, `analytics-web-app`), to confirm lockfile consistency.
 - Root, grafana workspace: `yarn workspace micromegas-micromegas-datasource build`, `typecheck`, `lint`, and `test:ci --coverage` (semver is used by istanbul and typescript-estree in these paths).
-- `welcome`: `yarn lint` and `yarn build`. `analytics-web-app` shares the root lockfile, so run its `yarn lint` and `yarn build` too.
+- `welcome`: `yarn lint` and `yarn build`. `analytics-web-app`: `yarn lint` and `yarn build`.
 - `grafana/`: `go build ./...` and `go test ./...`, which cover the `zstd` path used by Arrow IPC decoding.
 - After merge, confirm GitHub re-scans and alerts 755, 758 and 761 to 765 close.
