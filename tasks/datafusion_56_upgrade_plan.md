@@ -157,7 +157,9 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
     existing tests do) and asserts `get_file_schema_hash()` equals the bytes recorded on `main`
     before the bump (run the same test body on `main` to record them; precedent is the hash pin
     at `sql_view_test.rs:230-231`). The pinned value follows the pending decision on the arrow 60
-    `Field` Hash change.
+    `Field` Hash change. That existing pin in `rust/analytics/tests/sql_view_test.rs` (a
+    test-local view, `#[ignore]` live-DB, so CI won't catch drift) follows the same decision:
+    unchanged if the old bytes are preserved, updated to the new bytes if the cutover is accepted.
 12. **CHANGELOG** (handled by the `pr` stage): one `**Dependencies:**` bullet under `## Unreleased`
     naming the version moves, the validation fix for sorted materialized views, and "No SQL
     changes", plus a **Minor breaking change** clause: the `arrow`, `arrow_flight`, `datafusion`
@@ -183,7 +185,7 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
 - `rust/public/src/servers/deployment_notes_table_function.rs`
 - Tests: `rust/analytics/tests/{ordered_aggregation_spike_tests, limit_pushdown_tests,
   scan_cost_tests, expand_histogram_tests, log_stats_ordering_tests,
-  sql_batch_view_merge_ordering_tests, sql_partition_spec_sort_order_tests}.rs`,
+  sql_batch_view_merge_ordering_tests, sql_partition_spec_sort_order_tests, sql_view_test}.rs`,
   `rust/public/tests/large_message_tests.rs`
 - `CHANGELOG.md`
 
@@ -196,11 +198,8 @@ are. CHANGELOG entry per step 12.
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (main tree).
   The existing ordered-aggregation, log_stats ordering and sorted-merge plan tests keep the
   streaming-plan guarantees pinned under the new display strings.
-- The new `assert_ordering_satisfied` unit tests (step 5), plus
-  `seeded_log_stats_definition_passes_validation`, which reproduces the real breakage.
-- `python3 build/rust_ci.py native` / `wasm`: fmt, clippy, machete, audit, deny (both trees), the
-  wasm-deps version sync, and the bindings freshness check.
-- The new `log_stats` `get_file_schema_hash()` pin test (step 11).
+- Plus the tests added in steps 5 and 11 and the CI mirror in step 10.
+  `seeded_log_stats_definition_passes_validation` reproduces the real breakage.
 - Cross-version partition readability against a live stack: see Manual Verification.
 
 ## Manual Verification
@@ -212,11 +211,11 @@ Needs a live stack with partitions written by the pre-bump build, so it is not a
    wipe either.
 4. Check out the bumped branch and restart with `start_services.py`.
 5. Query the old partitions: `micromegas-query "SELECT * FROM blocks LIMIT 5"`,
-   `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`, and the
-   materialized `log_stats` view. Optionally re-run `test_blocks_query` and
-   `test_ddl_materialized_view` as a new-build DDL check only.
+   `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`. Optionally
+   re-run `test_blocks_query` and `python/micromegas/tests/test_ddl_materialized_view.py` as a
+   new-build DDL check only.
 Expected: all queries succeed with no parquet footer or metadata errors in `/tmp/analytics.log`.
-The `log_stats` `file_schema_hash` is covered by the no-DB test in step 11, not here.
+`log_stats` hash stability is covered by step 11.
 
 ## Decisions
 - Fix item 6 in `assert_ordering_satisfied`, not by widening the validation range (a real range would plan source scans, triggering JIT partition work and DB access).
@@ -224,4 +223,12 @@ The `log_stats` `file_schema_hash` is covered by the no-DB test in step 11, not 
 - Pin arrow/parquet `60.2` and object_store `0.14.3`, the resolved versions, not the `60.1` / `0.14.2` floors.
 
 ## Open Questions
-None.
+- arrow-schema 60 changed `impl Hash for Field`, so `SqlBatchView` and `export_log_view`
+  `file_schema_hash` values (`sql_batch_view.rs:332`, `export_log_view.rs:208`) change under the
+  bump, and partition lookup filters on the exact hash. Do we (a) accept the change and document a
+  one-time cutover in the CHANGELOG (old `log_stats` and user materialized-view partitions drop out
+  until admins run `retire_incompatible_partitions` and backfill with `materialize_partitions`), or
+  (b) add a version-stable schema-hash helper that reproduces the arrow-59 bytes? The code can't
+  settle it: there is no version-stable hasher and no precedent for a dependency-driven hash
+  change. The Design paragraph's claim that existing partitions stay usable depends on the answer,
+  as does step 11's pinned value.
