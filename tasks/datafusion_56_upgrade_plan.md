@@ -256,6 +256,7 @@ The `log_stats` hash pin is covered by step 11.
 - User decision: don't accept a DDL whose extract is trivially empty. Fix item 6 by giving validation a non-degenerate range rather than exempting `EmptyExec` from `assert_ordering_satisfied`, and reject (not just warn) an extract that still optimizes to an empty relation.
 - Pin arrow/parquet `60.2` and object_store `0.14.3`, the resolved versions, not the `60.1` / `0.14.2` floors.
 - Accept the arrow 60 schema-hash cutover with a CHANGELOG Operational note, following earlier hash bumps (CHANGELOG.md:791); no version-stable hasher.
+- AFK: keep Manual Verification step 5's optional re-run of `test_blocks_query` and `test_ddl_materialized_view.py` (an escalated review finding proposed deleting it; keeping it changes nothing built).
 
 ## Open Questions
 None.
