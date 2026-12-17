@@ -108,6 +108,11 @@ if let LogicalPlan::EmptyRelation(empty) = extract_df.clone().into_optimized_pla
 
 This runs the logical optimizer only. It doesn't plan physically, so it triggers no scans.
 
+`validate_view_definition` also runs at view-registry load (`view_registry.rs:199`,
+`fold_definition`). A stored definition with a contradictory extract that DataFusion 55 accepted is
+now skipped there (`skip()` logs a warning and emits `view_definition_load_failure`), and views
+reading it fail to fold. The remedy is to `DROP` it or `CREATE OR REPLACE` it.
+
 The queryable schemas and UDF/UDTF signatures are unchanged, and so are `SCHEMA_VERSION` and
 `partition_format_version`: the arrow 59→60 crossing keeps the existing parquet footer readable.
 Commit 084df5535 (the DataFusion 55.1 / arrow 59 bump) is the precedent for leaving
@@ -118,10 +123,7 @@ only; the cross-version check is the procedure in Manual Verification.
 every `SqlBatchView` changes under the bump, and partition lookup filters on the exact hash. The
 affected set is the built-in `processes` (`processes_view.rs:73`), `streams` (`streams_view.rs:59`)
 and `log_stats` views plus user (DDL) materialized views. `blocks`, `log_entries`, `measures` and
-the other views use constant hashes and are unaffected. The cutover is accepted, as earlier hash
-bumps were (CHANGELOG.md:791): old partitions of the affected views become invisible until
-rebuilt, the daemon refills its trailing window on its own, and older ranges are retired with
-`retire_incompatible_partitions` and rebuilt with `materialize_partitions`.
+the other views use constant hashes and are unaffected.
 
 ## Implementation Steps
 1. **Main workspace versions** (`rust/Cargo.toml`): `arrow`, `arrow-flight`, `arrow-ipc` and
@@ -179,7 +181,9 @@ rebuilt, the daemon refills its trailing window on its own, and older ranges are
 12. **CHANGELOG** (handled by the `pr` stage): one `**Dependencies:**` bullet under `## Unreleased`
     naming the version moves and the validation fix for sorted materialized views. It also says
     that `CREATE MATERIALIZED VIEW` now rejects an extract query whose filters are contradictory
-    (it could never produce a row). It also carries an **Operational note** modeled on
+    (it could never produce a row), and that stored definitions with a contradictory extract are now
+    skipped at registry load (warning plus `view_definition_load_failure`); the remedy is to `DROP`
+    or `CREATE OR REPLACE` the definition. It also carries an **Operational note** modeled on
     CHANGELOG.md:791: the `processes`, `streams`, `log_stats` and user materialized-view
     file-schema hashes change with arrow 60, so their old partitions become invisible until
     rebuilt; the daemon refills its trailing window on its own, and older ranges need
@@ -210,10 +214,14 @@ rebuilt, the daemon refills its trailing window on its own, and older ranges are
   scan_cost_tests, expand_histogram_tests, log_stats_ordering_tests,
   sql_batch_view_merge_ordering_tests, view_definition_validation_tests, sql_view_test}.rs`,
   `rust/public/tests/large_message_tests.rs`
+- `mkdocs/docs/admin/materialized-views.md`
 - `CHANGELOG.md`
 
 ## Documentation
-No mkdocs page names DataFusion internals or the aggregate display strings. The README's
+No mkdocs page names DataFusion internals or the aggregate display strings. In
+`mkdocs/docs/admin/materialized-views.md`, "What is checked at `CREATE` time" gains a bullet: the
+extract query must not optimize to an always-empty result (for example contradictory filters). The
+README's
 "DataFusion 55.2" mention is in the v0.32.0 release notes, which are historical and stay as they
 are. CHANGELOG entry per step 12.
 
@@ -226,7 +234,7 @@ are. CHANGELOG entry per step 12.
 - Cross-version partition readability against a live stack: see Manual Verification.
 
 ## Manual Verification
-Needs a live stack with partitions written by the pre-bump build, so it is not automated. It only checks that the old partitions are still readable.
+Needs a live stack with partitions written by the pre-bump build, so it is not automated. It checks that the old partitions are still readable and that the schema-hash cutover recovery works.
 1. On `main` (pre-bump build), start the stack: `python3 local_test_env/ai_scripts/start_services.py`.
 2. Let the services run so self-telemetry is ingested and the daemon materializes `log_stats`.
 3. Stop services with `python3 local_test_env/ai_scripts/stop_services.py`. It only kills the
