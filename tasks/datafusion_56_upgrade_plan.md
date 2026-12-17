@@ -1,0 +1,204 @@
+# Upgrade DataFusion to 56 Plan
+
+**GitHub Issue**: https://github.com/madesroches/micromegas/issues/1812
+
+## Overview
+Bump `datafusion` from 55.1 to 56.0, `arrow`/`arrow-flight`/`arrow-ipc`/`parquet` from 59.2 to
+60.2 and `object_store` from 0.13 to 0.14, in both the main `rust/` workspace and the excluded
+`rust/datafusion-wasm` tree. Then fix the API breakage and the one behavior change that reaches
+production code, and verify that the SQL surface (views, UDFs/UDTFs) is unchanged. A throwaway
+compile-and-test spike against the new versions was run while writing this plan, so every
+breakage below was actually seen, not guessed from the changelog.
+
+## Current State
+- `rust/Cargo.toml:36-38,53,72,79` declare `arrow`/`arrow-flight`/`arrow-ipc` `59.2`,
+  `datafusion = "55.1"`, `object_store = "0.13"` and `parquet = "59.2"`. The lockfile resolves
+  datafusion 55.2.0, arrow 59.3.0, parquet 59.3.3, object_store 0.13.2 and sqlparser 0.62.0.
+- `rust/datafusion-wasm/Cargo.toml` (its own workspace and `Cargo.lock`) pins `arrow = "59.2"` and
+  `datafusion = "55.1"`. `build/check_wasm_deps.py` fails CI if a dependency name shared with the
+  main workspace has a different version string.
+- crates.io: `datafusion 56.0.0` requires `arrow`/`arrow-schema`/`parquet` `^60.1.0`,
+  `object_store ^0.14.2` and `sqlparser ^0.63.0`. The newest releases are arrow/parquet 60.2.0 and
+  object_store 0.14.3.
+- **jsonb**: the workspace pins `jsonb = "0.5.5"` (locked to 0.5.6). jsonb has no arrow or
+  datafusion dependency (checked for 0.5.5 and 0.6.0), so it is compatible as is and is not part
+  of this bump.
+- Upstream upgrade guide: `docs/source/library-user-guide/upgrading/56.0.0.md` at tag `56.0.0`
+  in apache/datafusion.
+
+### Breakage seen in the spike
+1. **arrow-flight**: the `flight-sql-experimental` feature no longer exists. It is now
+   `flight-sql` (`rust/Cargo.toml:37`).
+2. **object_store 0.14**: `GetResult` gained a required `extensions: Extensions` field, so the
+   struct literals at `rust/object-cache/src/client.rs:734,856`,
+   `rust/object-cache/src/l1_store.rs:168` and `rust/object-cache/tests/range_cache_tests.rs:1169`
+   no longer compile.
+3. **`TableProvider::scan`**: `projection` changed from `Option<&Vec<usize>>` to
+   `Option<&[usize]>`. That affects 26 signatures across `datafusion-extensions`, `analytics`,
+   `public` and the analytics tests. Most are a type change only. The
+   `projection.cloned()` calls at `rust/analytics/src/lakehouse/partitioned_execution_plan.rs:423,471`
+   and `rust/analytics/tests/ordered_aggregation_spike_tests.rs:116` become
+   `projection.map(<[usize]>::to_vec)`. `rust/analytics/tests/scan_cost_tests.rs:117` becomes
+   `projection.as_deref()`, and `rust/analytics/tests/expand_histogram_tests.rs:234` needs
+   `Some(&[1])` (clippy `useless_vec`).
+4. **arrow-flight `batches_to_flight_data`** takes an iterator of `&RecordBatch`:
+   `rust/public/tests/large_message_tests.rs:76` passes `[&batch]` instead of `vec![batch]`.
+5. **Plan display**: aggregates now print `group_clustering_mode=Full` /
+   `group_clustering_mode=Partial(..)` instead of `ordering_mode=Sorted` /
+   `ordering_mode=PartiallySorted(..)` (upstream "Aggregate group-clustering APIs"). The plans
+   are unchanged and still stream, but the string assertions in
+   `rust/analytics/tests/ordered_aggregation_spike_tests.rs`,
+   `rust/analytics/tests/log_stats_ordering_tests.rs` and
+   `rust/analytics/tests/sql_batch_view_merge_ordering_tests.rs` fail (11 tests).
+6. **Behavior change, contradictory-range folding** (upstream apache/datafusion 26132, "simplify
+   contradictory ranges across AND/OR predicates"). View-definition validation
+   (`rust/analytics/src/lakehouse/view_definition.rs:670-674`) plans the extract query over the
+   degenerate range `TimeRange::new(now, now)`, so the extract's
+   `insert_time >= '{begin}' AND insert_time < '{end}'` becomes `x >= c AND x < c`. DataFusion 56
+   folds that to an empty relation, and the whole physical plan, the applied `DataFrame::sort`
+   included, becomes a bare `EmptyExec` with no declared output ordering.
+   `assert_ordering_satisfied` (`rust/analytics/src/lakehouse/partitioned_execution_plan.rs:272`)
+   then rejects it, so validation of **every** view declaring `merge_sort_order` fails. That
+   includes the seeded `log_stats` definition (`view_definition_validation_tests::seeded_log_stats_definition_passes_validation`)
+   and any `CREATE MATERIALIZED VIEW ... merge_sort_order` from users. This one reaches
+   production: without a fix, users could no longer create or alter sorted materialized views.
+7. **cargo-deny duplicates**: new duplicate versions of `atoi` (arrow-cast), `lock_api`,
+   `parking_lot`, `parking_lot_core` (datafusion 56), `nix`, `spin` (object_store 0.14),
+   `zstd` and `zstd-safe` (arrow-ipc 60). `wasm-streams` is no longer duplicated, so its skip
+   entry becomes `unnecessary-skip`, and `reqwest` 0.12 is now pulled in only by `oauth2`
+   (object_store 0.14 is on 0.13).
+8. **Stale comments**: `rust/analytics/src/lakehouse/log_stats_view.rs:30-31` (`InputOrderMode`,
+   `PartiallySorted`) and `rust/analytics/src/lakehouse/sql_batch_view.rs:201` (`PartiallySorted`)
+   name the renamed concepts.
+
+Upgrade-guide items checked and found not to apply: the MSRV of 1.95 (the pinned toolchain is
+newer), deprecated `supports_limit_pushdown` (not overridden here), `date_bin` rejecting
+non-positive strides (every in-tree stride is a positive literal), `map_extract`/`element_at`,
+`floor`/`ceil`, `DescribeTable`, the statistics-provider deprecations and session time zones for
+mixed timestamp operations (every in-tree timestamp is UTC-tagged). With the fixes above applied,
+the workspace builds, clippy passes with `-D warnings`, the `analytics` test suite passes and
+`datafusion-wasm` builds for `wasm32-unknown-unknown`.
+
+## Design
+A dependency bump plus mechanical API fixes. The only non-mechanical change is item 6.
+
+**Empty-plan ordering (item 6).** In `assert_ordering_satisfied`, treat a plan whose root is
+`EmptyExec` as satisfying any ordering:
+
+```rust
+let ordering_satisfied = plan.is::<EmptyExec>()
+    || plan.properties().equivalence_properties().ordering_satisfy(lex)?;
+```
+
+A plan that emits no rows is trivially ordered, so recording a `sort_order` for it is still
+truthful. The check lives in the shared assertion, so it also covers the extract and merge paths
+(`sql_partition_spec.rs`, `merge.rs`) if the optimizer ever proves one of those empty, for example
+when a user's filter is self-contradictory. `scan_cost.rs:196` already special-cases `EmptyExec`
+the same way. `make_lex_ordering` still runs first, so validation still rejects a declared sort
+column missing from the extract's schema, which is the author-reachable failure the check exists
+for. `DataFrame::sort` still fails earlier on unknown columns too.
+
+The SQL surface is unchanged. No view schema, UDF or UDTF signature is touched. `SCHEMA_VERSION`
+and `partition_format_version` stay as they are: the arrow 59→60 crossing keeps the existing
+parquet footer readable. That is the precedent set by the 55.1 bump, whose metadata-load path is
+covered by `partition_metadata` tests. Run the integration check in Testing Strategy to confirm
+it.
+
+## Implementation Steps
+1. **Main workspace versions** (`rust/Cargo.toml`): `arrow`, `arrow-flight`, `arrow-ipc` and
+   `parquet` to `"60.2"`, `datafusion = "56.0"`, `object_store = { version = "0.14.2", ... }` and
+   `arrow-flight` features `["flight-sql"]`. Run `cargo update -p datafusion -p arrow -p parquet
+   -p object_store -p arrow-flight -p arrow-ipc` from `rust/`.
+2. **object_store `GetResult`**: add `extensions: Default::default()` to the four literals in
+   item 2.
+3. **`scan` projection**: change every `projection: Option<&Vec<usize>>` to `Option<&[usize]>`,
+   including helpers such as `datafusion-extensions/src/jsonb/array_elements.rs:91` `empty_exec`
+   and the four `partitioned_execution_plan.rs` helper functions. Apply the call-site fixes from
+   item 3.
+4. **Flight test**: `public/tests/large_message_tests.rs:76` per item 4.
+5. **Empty-plan ordering**: apply the Design change in
+   `rust/analytics/src/lakehouse/partitioned_execution_plan.rs`. Add a no-DB unit test next to the
+   existing ordering tests: `assert_ordering_satisfied` accepts an `EmptyExec` for a non-empty
+   column list, and still rejects an unsorted non-empty plan (for example a `MemorySourceConfig`
+   exec with no declared ordering). The seeded `log_stats` validation test pins the original
+   failure end to end.
+6. **Plan-display assertions**: in the three test files from item 5, replace
+   `ordering_mode=Sorted` with `group_clustering_mode=Full` and `ordering_mode=PartiallySorted`
+   with `group_clustering_mode=Partial`, including their doc comments.
+7. **Stale comments**: in the files from item 8, reword `InputOrderMode`/`PartiallySorted` as the
+   aggregate's group-clustering mode degrading to partial.
+8. **cargo-deny** (`rust/deny.toml` `bans.skip`): add `atoi`, `lock_api`, `nix`, `parking_lot`,
+   `parking_lot_core`, `spin`, `zstd` and `zstd-safe` under a comment naming arrow 60 /
+   object_store 0.14 / DataFusion 56 as the source. Remove `wasm-streams`, and narrow the
+   `reqwest` comment to `oauth2` alone. Re-run `cargo deny check` for both trees and adjust if the
+   wasm tree reports differently.
+9. **datafusion-wasm** (`rust/datafusion-wasm/Cargo.toml`): `arrow = "60.2"`, `datafusion =
+   "56.0"`, then `cargo update -p datafusion -p arrow` in that directory. Run
+   `python3 build/check_wasm_deps.py` from the repo root. Regenerate the checked-in bindings
+   (`python3 build.py` in `rust/datafusion-wasm/`) and confirm `python3 build.py --check` passes.
+10. **CI mirror**: `cargo fmt`, `python3 build/rust_ci.py native` and `python3 build/rust_ci.py wasm`.
+11. **CHANGELOG** (handled by the `pr` stage): one `**Build:**` bullet under `## Unreleased` naming
+    the version moves, the validation fix for sorted materialized views, and "No SQL changes",
+    plus a **Minor breaking change** clause: `TableProvider::scan` implementations in
+    `micromegas-datafusion-extensions`/`micromegas-analytics` take `Option<&[usize]>` (that is
+    DataFusion's own break, surfaced through the re-exported types), and the arrow-flight feature
+    is renamed.
+
+## Files to Modify
+- `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/deny.toml`
+- `rust/datafusion-wasm/Cargo.toml`, `rust/datafusion-wasm/Cargo.lock`
+- `analytics-web-app/src/lib/datafusion-wasm/**` (regenerated, only if they drift)
+- `rust/object-cache/src/client.rs`, `rust/object-cache/src/l1_store.rs`,
+  `rust/object-cache/tests/range_cache_tests.rs`
+- `rust/datafusion-extensions/src/histogram/expand.rs`,
+  `rust/datafusion-extensions/src/jsonb/{array_elements,each}.rs`
+- `rust/analytics/src/lakehouse/{partitioned_execution_plan, partitioned_table_provider,
+  perfetto_trace_execution_plan, view_partitions_table_function, process_spans_table_function,
+  parse_block_table_function, list_view_set_definitions_table_function, materialized_view,
+  list_audience_grants_table_function, check_view_merge_table_function, list_view_sets_table_function,
+  list_partitions_table_function, list_query_denials_table_function, log_stats_view, sql_batch_view}.rs`,
+  `rust/analytics/src/dfext/log_stream_table_provider.rs`
+- `rust/public/src/servers/deployment_notes_table_function.rs`
+- Tests: `rust/analytics/tests/{ordered_aggregation_spike_tests, limit_pushdown_tests,
+  scan_cost_tests, expand_histogram_tests, log_stats_ordering_tests,
+  sql_batch_view_merge_ordering_tests}.rs`, `rust/public/tests/large_message_tests.rs`
+- `CHANGELOG.md`
+
+## Trade-offs
+- **Where to fix item 6.** Alternatives were a non-degenerate validation range (for example
+  `[now - 1s, now)`) or leaving the extract filter unfolded. A real range turns validation into
+  real planning of source scans, which can trigger JIT partition work and database access. The
+  degenerate range exists to avoid exactly that. Fixing the shared assertion is one line, keeps
+  validation cheap, and also makes the extract and merge paths robust to optimizer-proven
+  emptiness.
+- **Matching `EmptyExec` vs. checking exact zero-row statistics.** Matching `EmptyExec` mirrors
+  `scan_cost.rs` and is the shape the optimizer actually produces. Statistics-based detection is
+  broader, but nothing here needs it.
+- **jsonb stays on 0.5.** It has no arrow/datafusion coupling, so moving to 0.6 is an independent
+  change and is left out of this bump.
+- **arrow 60.2 rather than the 60.1 floor.** It is the version Cargo resolves anyway, and the
+  manifest then states what is actually locked.
+
+## Documentation
+No mkdocs page names DataFusion internals or the aggregate display strings. The README's
+"DataFusion 55.2" mention is in the v0.32.0 release notes, which are historical and stay as they
+are. CHANGELOG entry per step 11.
+
+## Testing Strategy
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (main tree).
+  The existing ordered-aggregation, log_stats ordering and sorted-merge plan tests keep the
+  streaming-plan guarantees pinned under the new display strings.
+- The new `assert_ordering_satisfied` unit tests (step 5), plus
+  `seeded_log_stats_definition_passes_validation`, which reproduces the real breakage.
+- `python3 build/rust_ci.py native` / `wasm`: fmt, clippy, machete, audit, deny (both trees), the
+  wasm-deps version sync, and the bindings freshness check.
+- Python integration tests against a local stack (`local_test_env/ai_scripts/start_services.py`,
+  then the `python/micromegas` test suite, in particular `test_blocks_query` and
+  `test_ddl_materialized_view`). They catch parquet-footer and metadata incompatibilities in
+  partitions written by the previous arrow version, plus end-to-end `CREATE MATERIALIZED VIEW`
+  with `merge_sort_order`. Fakes cannot reproduce either.
+
+## Decisions
+
+## Open Questions
+None.
