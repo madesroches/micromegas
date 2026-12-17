@@ -287,8 +287,8 @@ async fn write_rows_accepts_null_when_field_declared_nullable() {
     .expect("a NULL under a declared nullable column must succeed");
 }
 
-/// Delegates to an `InMemory` store and counts deletes (`delete` is routed through
-/// `delete_stream` in object_store 0.13).
+/// Delegates to an `InMemory` store and counts deletes (`ObjectStoreExt::delete` is routed
+/// through `delete_stream`).
 #[derive(Debug)]
 struct DeleteCountingStore {
     inner: Arc<InMemory>,
