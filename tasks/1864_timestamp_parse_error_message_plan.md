@@ -79,8 +79,6 @@ No signature change; the SQL surface is unchanged (only an error message differs
   re-wrap in `Plan` (e.g. `view_partitions_for_insert_range`), as it already does for the
   `can't convert ... to timestamp` arm. Acceptable.
 
-## Decisions
-
 ## Documentation
 
 No docs change: `mkdocs/docs/admin/functions-reference.md` already states the arguments are RFC 3339.
