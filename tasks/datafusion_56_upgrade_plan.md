@@ -94,13 +94,12 @@ let ordering_satisfied = plan.is::<EmptyExec>()
         .with_context(|| format!("checking {label} plan output ordering"))?;
 ```
 
-A plan that emits no rows is trivially ordered, so recording a `sort_order` for it is still
-truthful. The check lives in the shared assertion, so it also covers the extract and merge paths
+The check lives in the shared assertion, so it also covers the extract and merge paths
 (`sql_partition_spec.rs`, `merge.rs`) if the optimizer ever proves one of those empty, for example
 when a user's filter is self-contradictory. `scan_cost.rs:196` already special-cases `EmptyExec`
 the same way. `make_lex_ordering` still runs first, so validation still rejects a declared sort
 column missing from the extract's schema, which is the author-reachable failure the check exists
-for. `DataFrame::sort` still fails earlier on unknown columns too.
+for.
 
 The SQL surface is unchanged. No view schema, UDF or UDTF signature is touched. `SCHEMA_VERSION`
 and `partition_format_version` stay as they are: the arrow 59→60 crossing keeps the existing
@@ -121,14 +120,17 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
    item 3.
 4. **Flight test**: `public/tests/large_message_tests.rs:76` per item 4.
 5. **Empty-plan ordering**: apply the Design change in
-   `rust/analytics/src/lakehouse/partitioned_execution_plan.rs`. Add no-DB tests of `plan_sorted_extract` in the new
-   `rust/analytics/tests/sql_partition_spec_sort_order_tests.rs`: it accepts an `EmptyExec` plan
-   for a non-empty column list, and the "rejects" case uses a `MemorySourceConfig` exec over a
-   non-empty batch with no declared ordering (precedent: `limit_pushdown_tests.rs`). The seeded `log_stats` validation test pins the original
+   `rust/analytics/src/lakehouse/partitioned_execution_plan.rs`. Add no-DB tests in the existing
+   `rust/analytics/tests/sql_partition_spec_sort_order_tests.rs` that call
+   `micromegas_analytics::lakehouse::partitioned_execution_plan::assert_ordering_satisfied`
+   directly: one passes an `EmptyExec` with a non-empty column list and expects acceptance; the
+   other passes a `MemorySourceConfig`-backed `DataSourceExec` over a non-empty batch with no
+   declared ordering and expects rejection (precedent: `limit_pushdown_tests.rs`). The seeded `log_stats` validation test pins the original
    failure end to end.
 6. **Plan-display assertions**: in the three test files from item 5, replace
    `ordering_mode=Sorted` with `group_clustering_mode=Full` and `ordering_mode=PartiallySorted`
-   with `group_clustering_mode=Partial`, including their doc comments.
+   with `group_clustering_mode=Partial`, including their doc comments. Also reword the doc comment at
+   `ordered_aggregation_spike_tests.rs:4` so it no longer names a DataFusion version.
 7. **Stale comments**: in the files from item 8, reword `InputOrderMode`/`PartiallySorted` as the
    aggregate's group-clustering mode degrading to partial.
 8. **cargo-deny** (`rust/deny.toml` `bans.skip`): add `atoi`, `lock_api`, `nix`, `parking_lot`,
@@ -137,7 +139,10 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
    `reqwest` comment to `oauth2` alone. Re-run `cargo deny check` for both trees and adjust if the
    wasm tree reports differently. In `rust/.cargo/audit.toml`, delete the `RUSTSEC-2026-0194` and
    `RUSTSEC-2026-0195` ignores (quick-xml 0.39.4 via object_store 0.13.2) and their comment block,
-   since the bump resolves quick-xml 0.42.0, then confirm `cargo audit` passes.
+   since the bump resolves quick-xml 0.42.0. In both that file and
+   `rust/datafusion-wasm/.cargo/audit.toml`, also remove the `RUSTSEC-2026-0542` (humantime 2.3.0)
+   ignore and the humantime wording in its comment block, since humantime leaves both lockfiles
+   with object_store 0.14. Then confirm `cargo audit` passes in both trees.
 9. **datafusion-wasm** (`rust/datafusion-wasm/Cargo.toml`): `arrow = "60.2"`, `datafusion =
    "56.0"`, then `cargo update -p datafusion -p arrow` in that directory. Run
    `python3 build/check_wasm_deps.py` from the repo root. Regenerate the checked-in bindings
@@ -152,7 +157,8 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
 
 ## Files to Modify
 - `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/deny.toml`, `rust/.cargo/audit.toml`
-- `rust/datafusion-wasm/Cargo.toml`, `rust/datafusion-wasm/Cargo.lock`
+- `rust/datafusion-wasm/Cargo.toml`, `rust/datafusion-wasm/Cargo.lock`,
+  `rust/datafusion-wasm/.cargo/audit.toml`
 - `analytics-web-app/src/lib/datafusion-wasm/**` (regenerated, only if they drift)
 - `rust/object-cache/src/client.rs`, `rust/object-cache/src/l1_store.rs`,
   `rust/object-cache/tests/range_cache_tests.rs`
@@ -167,8 +173,8 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
 - `rust/public/src/servers/deployment_notes_table_function.rs`
 - Tests: `rust/analytics/tests/{ordered_aggregation_spike_tests, limit_pushdown_tests,
   scan_cost_tests, expand_histogram_tests, log_stats_ordering_tests,
-  sql_batch_view_merge_ordering_tests}.rs`, `rust/public/tests/large_message_tests.rs`
-- New test: `rust/analytics/tests/sql_partition_spec_sort_order_tests.rs`
+  sql_batch_view_merge_ordering_tests, sql_partition_spec_sort_order_tests}.rs`,
+  `rust/public/tests/large_message_tests.rs`
 - `CHANGELOG.md`
 
 ## Documentation
@@ -189,16 +195,15 @@ are. CHANGELOG entry per step 11.
 ## Manual Verification
 Needs a live stack with partitions written by the pre-bump build, so it is not automated.
 1. On `main` (pre-bump build), start the stack: `python3 local_test_env/ai_scripts/start_services.py`.
-2. Ingest and materialize data by running the `python/micromegas` test suite (poetry venv), then
-   wait for the maintenance daemon to materialize views.
+2. Let the services run so self-telemetry is ingested and the daemon materializes `log_stats`.
 3. Stop services with `python3 local_test_env/ai_scripts/stop_services.py`. It only kills the
    processes and removes `/tmp` logs; it does not touch Postgres or object storage, so do not
    wipe either.
 4. Check out the bumped branch and restart with `start_services.py`.
 5. Query the old partitions: `micromegas-query "SELECT * FROM blocks LIMIT 5"`,
-   `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`, and a
-   materialized view such as `log_stats`. Then re-run `test_blocks_query` and
-   `test_ddl_materialized_view`.
+   `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`, and the
+   materialized `log_stats` view. Optionally re-run `test_blocks_query` and
+   `test_ddl_materialized_view` as a new-build DDL check only.
 Expected: all queries succeed with no parquet footer or metadata errors in `/tmp/analytics.log`.
 
 ## Decisions
