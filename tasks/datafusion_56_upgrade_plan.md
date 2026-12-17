@@ -109,7 +109,7 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
 
 ## Implementation Steps
 1. **Main workspace versions** (`rust/Cargo.toml`): `arrow`, `arrow-flight`, `arrow-ipc` and
-   `parquet` to `"60.2"`, `datafusion = "56.0"`, `object_store = { version = "0.14.2", ... }` and
+   `parquet` to `"60.2"`, `datafusion = "56.0"`, `object_store = { version = "0.14.3", ... }` and
    `arrow-flight` features `["flight-sql"]`. Run `cargo update -p datafusion -p arrow -p parquet
    -p object_store -p arrow-flight -p arrow-ipc` from `rust/`.
 2. **object_store `GetResult`**: add `extensions: Default::default()` to the four literals in
@@ -152,7 +152,13 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
    `python3 build/check_wasm_deps.py` from the repo root. Regenerate the checked-in bindings
    (`python3 build.py` in `rust/datafusion-wasm/`) and confirm `python3 build.py --check` passes.
 10. **CI mirror**: `cargo fmt`, `python3 build/rust_ci.py native` and `python3 build/rust_ci.py wasm`.
-11. **CHANGELOG** (handled by the `pr` stage): one `**Dependencies:**` bullet under `## Unreleased`
+11. **`log_stats` schema-hash test**: in `rust/analytics/tests/log_stats_ordering_tests.rs`, add a
+    no-DB test that builds `log_stats` offline (lazy `PgPool` plus in-memory object store, as the
+    existing tests do) and asserts `get_file_schema_hash()` equals the bytes recorded on `main`
+    before the bump (run the same test body on `main` to record them; precedent is the hash pin
+    at `sql_view_test.rs:230-231`). The pinned value follows the pending decision on the arrow 60
+    `Field` Hash change.
+12. **CHANGELOG** (handled by the `pr` stage): one `**Dependencies:**` bullet under `## Unreleased`
     naming the version moves, the validation fix for sorted materialized views, and "No SQL
     changes", plus a **Minor breaking change** clause: the `arrow`, `arrow_flight`, `datafusion`
     and `object_store` re-exports in `rust/public/src/lib.rs` move major versions,
@@ -184,7 +190,7 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
 ## Documentation
 No mkdocs page names DataFusion internals or the aggregate display strings. The README's
 "DataFusion 55.2" mention is in the v0.32.0 release notes, which are historical and stay as they
-are. CHANGELOG entry per step 11.
+are. CHANGELOG entry per step 12.
 
 ## Testing Strategy
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (main tree).
@@ -194,35 +200,28 @@ are. CHANGELOG entry per step 11.
   `seeded_log_stats_definition_passes_validation`, which reproduces the real breakage.
 - `python3 build/rust_ci.py native` / `wasm`: fmt, clippy, machete, audit, deny (both trees), the
   wasm-deps version sync, and the bindings freshness check.
-- Cross-version partition check against a live stack: see Manual Verification.
+- The new `log_stats` `get_file_schema_hash()` pin test (step 11).
+- Cross-version partition readability against a live stack: see Manual Verification.
 
 ## Manual Verification
-Needs a live stack with partitions written by the pre-bump build, so it is not automated.
+Needs a live stack with partitions written by the pre-bump build, so it is not automated. It only checks that the old partitions are still readable.
 1. On `main` (pre-bump build), start the stack: `python3 local_test_env/ai_scripts/start_services.py`.
 2. Let the services run so self-telemetry is ingested and the daemon materializes `log_stats`.
-   Record `SELECT view_set_name, file_schema_hash, count(*) FROM list_partitions() WHERE
-   view_set_name = 'log_stats' GROUP BY 1, 2` and `SELECT current_schema_hash FROM
-   list_view_sets() WHERE view_set_name = 'log_stats'`.
 3. Stop services with `python3 local_test_env/ai_scripts/stop_services.py`. It only kills the
    processes and removes `/tmp` logs; it does not touch Postgres or object storage, so do not
    wipe either.
-4. Check out the bumped branch and restart with `start_services.py`. Re-run both queries from
-   step 2.
+4. Check out the bumped branch and restart with `start_services.py`.
 5. Query the old partitions: `micromegas-query "SELECT * FROM blocks LIMIT 5"`,
    `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`, and the
    materialized `log_stats` view. Optionally re-run `test_blocks_query` and
    `test_ddl_materialized_view` as a new-build DDL check only.
-6. Run `cargo test -p micromegas-analytics --test sql_view_test -- --ignored` from `rust/` against
-   the live stack (`MICROMEGAS_SQL_CONNECTION_STRING` and `MICROMEGAS_OBJECT_STORE_URI` set); it
-   pins the `log_stats` hash value.
 Expected: all queries succeed with no parquet footer or metadata errors in `/tmp/analytics.log`.
-`current_schema_hash` is identical before and after, and the pre-bump `log_stats` partitions are
-still listed with that same `file_schema_hash` (not replaced by a new one).
+The `log_stats` `file_schema_hash` is covered by the no-DB test in step 11, not here.
 
 ## Decisions
 - Fix item 6 in `assert_ordering_satisfied`, not by widening the validation range (a real range would plan source scans, triggering JIT partition work and DB access).
 - Match `EmptyExec`, not zero-row statistics (mirrors `scan_cost.rs`).
-- Pin arrow/parquet `60.2`, the resolved version, not the `60.1` floor.
+- Pin arrow/parquet `60.2` and object_store `0.14.3`, the resolved versions, not the `60.1` / `0.14.2` floors.
 
 ## Open Questions
 None.
