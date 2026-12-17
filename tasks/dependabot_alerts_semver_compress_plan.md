@@ -57,11 +57,10 @@ Leave open. Re-check `openidconnect` on crates.io when implementing: if a releas
 - `CHANGELOG.md`
 
 ## Trade-offs
-- **A `semver` resolution instead of `yarn up -R`.** A resolution pins the floor permanently and survives later lockfile regeneration, but it adds a block entry per range and per major (6 and 7). Existing ranges already admit the patched releases, so a lockfile refresh is enough and keeps `package.json` untouched.
 - **`compress` to v1.20.2 exactly versus the latest 1.20.x patch.** The minimum clears the alert; the latest 1.20 patch gets later zstd fixes for the same risk, and Go's minimal version selection makes the extra bump free for the plugin.
 
 ## Decisions
-- Alert 751 (`rsa`) stays open unless an `openidconnect` release on `rsa ^0.10` exists at implementation time; it is tracked under #1246 and never dismissed.
+- Alert 751 (`rsa`) stays open unless an `openidconnect` release on `rsa ^0.10` exists at implementation time; it is tracked by the RUSTSEC-2023-0071 ignore entry in `rust/.cargo/audit.toml` and never dismissed.
 - A git dependency on unreleased `openidconnect` was rejected, as before.
 
 ## Documentation
