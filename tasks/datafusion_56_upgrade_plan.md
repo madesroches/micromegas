@@ -257,6 +257,7 @@ The `log_stats` hash pin is covered by step 11.
 - Pin arrow/parquet `60.2` and object_store `0.14.3`, the resolved versions, not the `60.1` / `0.14.2` floors.
 - Accept the arrow 60 schema-hash cutover with a CHANGELOG Operational note, following earlier hash bumps (CHANGELOG.md:791); no version-stable hasher.
 - AFK: keep Manual Verification step 5's optional re-run of `test_blocks_query` and `test_ddl_materialized_view.py` (an escalated review finding proposed deleting it; keeping it changes nothing built).
+- Implementation: the pre-bump `log_stats` hash was not re-derived on `main` (it would need a second full DataFusion 55 build); the change is confirmed instead by the test-local view's old pin differing from its recomputed post-bump bytes.
 
 ## Open Questions
 None.
