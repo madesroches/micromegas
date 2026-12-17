@@ -132,7 +132,7 @@ between `## Cost comparison` and `## Qualitative differences`.
     - a table of the issue's 15 rows (BubbleUp, Anomaly Detection, Triggers, SLOs, Service
       Map, Canvas/Hexie/Goal Agents, AI tool connectors, Slack app, Frontend observability,
       Markers, Team query history UI, Refinery, Telemetry Pipeline,
-      Kubernetes/eBPF/CI-CD, Terraform provider);
+      Kubernetes/CI-CD, Terraform provider);
     - Micromegas cells link to the existing docs pages the issue cites (`../grafana/index.md`,
       `../admin/mcp.md`, `../query-guide/query-audit-log.md`) with relative links, so `--strict`
       validates them. The Terraform row links view sets to `../admin/views-as-code.md` and

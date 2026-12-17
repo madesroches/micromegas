@@ -70,7 +70,7 @@ Honeycomb is a query and debugging product with capabilities Micromegas lacks. T
 | Team query history UI | Search every query teammates ran | A [query audit log](../query-guide/query-audit-log.md) exists, but no UI for browsing it |
 | Refinery | Tail-based, dynamic sampling of whole traces before storage | No proxy; Micromegas deliberately stores everything instead |
 | Telemetry Pipeline | Manages fleets of OTel collectors and routes data | Absent |
-| Kubernetes, eBPF and CI/CD integrations | Cluster telemetry, eBPF collection, build pipeline traces | No Kubernetes integration, Helm chart or host agent; CloudWatch, Firehose, EventBridge and Redis integrations exist |
+| Kubernetes and CI/CD integrations | Cluster telemetry, build pipeline traces | No Kubernetes integration, Helm chart or host agent; CloudWatch, Firehose, EventBridge and Redis integrations exist |
 | Terraform provider | Manage triggers, SLOs and boards as code | [View sets](../admin/views-as-code.md) and [screens](../web-app/notebooks/screens-as-code.md) can be managed as code, but there is no Terraform provider |
 
 ### Micromegas has a partial version
