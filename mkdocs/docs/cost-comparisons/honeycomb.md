@@ -58,7 +58,7 @@ Honeycomb is a query and debugging product with capabilities Micromegas lacks. T
 | Honeycomb feature | What it does | Micromegas today |
 | :--- | :--- | :--- |
 | BubbleUp | Select outlier events on a chart and it ranks every attribute by how the selection differs from the baseline | Absent; comparison SQL is written by hand |
-| Anomaly Detection | Learns a baseline per service for error rate and for whether the service is reporting at all; alerts in Slack, no thresholds to set | Absent |
+| Anomaly Detection | Learns a baseline per service for error rate and for whether the service is reporting at all; notifies Slack, PagerDuty, email or webhooks, no thresholds to set | Absent |
 | Triggers | Alert on any query result; notify PagerDuty, Slack, Teams, webhooks or email | No alert engine; alerting goes through the [Grafana plugin](../grafana/index.md) |
 | SLOs | Error budgets, burn-rate alerts, historical health, SLO reporting API | Absent (could be approximated with SQL plus Grafana) |
 | Service Map | Dependency graph built from traces | Absent |
@@ -68,7 +68,6 @@ Honeycomb is a query and debugging product with capabilities Micromegas lacks. T
 | Frontend observability | Web, iOS, Android and React Native SDKs; Core Web Vitals; mobile metrics such as cold start and hangs; ready-made frontend dashboards | No browser or mobile SDK; game clients are covered by the Unreal plugin |
 | Markers | Vertical chart annotations for deploys, incidents and feature-flag changes, created through an API or CLI | Absent; only horizontal threshold lines (`reference_lines`) |
 | Team query history UI | Search every query teammates ran | A [query audit log](../query-guide/query-audit-log.md) exists, but no UI for browsing it |
-| Live tail | Watch log lines as they arrive | Absent; the closest is a log cell on auto-refresh |
 | Refinery | Tail-based, dynamic sampling of whole traces before storage | No proxy; Micromegas deliberately stores everything instead |
 | Telemetry Pipeline | Manages fleets of OTel collectors and routes data | Absent |
 | Kubernetes, eBPF and CI/CD integrations | Cluster telemetry, eBPF collection, build pipeline traces | No Kubernetes integration, Helm chart or host agent; CloudWatch, Firehose, EventBridge and Redis integrations exist |
@@ -78,11 +77,11 @@ Honeycomb is a query and debugging product with capabilities Micromegas lacks. T
 
 *   **Distributed tracing across services:** `otel_spans` carries W3C trace and span IDs, but spans are processed per process, so a trace that crosses services needs one UNION per process (see [OTLP ingestion](../otlp/index.md)). Native Rust and Unreal spans are not propagated across processes. The trace UI is a flame graph or swimlane, not an APM-style waterfall.
 *   **Heatmaps:** histogram UDFs, `bin_center` and color-scale UDFs exist, but there is no dedicated heatmap cell like Honeycomb's one-click latency heatmap.
-*   **Comparing time ranges:** possible by hand with per-cell time ranges or SQL; Honeycomb has a Correlations tab.
+*   **Comparing time ranges:** possible by hand with per-cell time ranges or SQL; Honeycomb has a one-click Time Comparison (compare to a previous time period) in the query time picker.
 *   **Freshness:** data appears after the client flushes (every 60 s by default, 5 s in the quickstart) plus about 1 s of processing. Honeycomb data is queryable within seconds.
 *   **OTLP:** Micromegas accepts OTLP over HTTP only; Honeycomb also accepts gRPC.
 *   **GDPR deletion:** Micromegas has only time-based retention (`retention_days`, per-tag horizons); deleting a specific person's data is manual SQL.
-*   **SSO and tenancy:** Micromegas has OIDC, audience-based access control and groups. Honeycomb also offers SAML (Okta, Entra), Google SSO, separate environments and dataset restrictions.
+*   **SSO and tenancy:** Micromegas supports OIDC providers such as Google, Entra ID and Okta, plus audience-based access control and groups. Honeycomb additionally offers SAML, separate environments and dataset restrictions.
 
 ### Comes from being a vendor
 
@@ -100,7 +99,7 @@ Honeycomb is a query and debugging product with capabilities Micromegas lacks. T
 *   Retention limited only by what you pay for object storage.
 *   Apache-2.0 license, no paid tier.
 
-The gaps differ in how hard they are to close. Cross-service traces and data fresh within seconds need real design work, because of the per-process processing model and the batching that trades freshness for low overhead. BubbleUp-style comparison, alerts and SLOs, markers, a service map and live tail could be built on what exists. A sampling proxy and a managed pipeline are out of scope by philosophy. Browser and mobile RUM and an in-app AI investigation agent are large separate investments. See [When to Use Micromegas](../when-to-use/index.md) for the general limits.
+The gaps differ in how hard they are to close. Cross-service traces and data fresh within seconds need real design work, because of the per-process processing model and the batching that trades freshness for low overhead. BubbleUp-style comparison, alerts and SLOs, markers and a service map could be built on what exists. A sampling proxy and a managed pipeline are out of scope by philosophy. Browser and mobile RUM and an in-app AI investigation agent are large separate investments. See [When to Use Micromegas](../when-to-use/index.md) for the general limits.
 
 ## Qualitative differences
 

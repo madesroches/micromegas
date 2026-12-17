@@ -129,9 +129,9 @@ between `## Cost comparison` and `## Qualitative differences`.
   each feature with its Micromegas status in one line. Keep sentences plain and avoid
   restating the cost figures.
   - *Honeycomb has, Micromegas doesn't*:
-    - a table of the issue's 16 rows (BubbleUp, Anomaly Detection, Triggers, SLOs, Service
+    - a table of the issue's 15 rows (BubbleUp, Anomaly Detection, Triggers, SLOs, Service
       Map, Canvas/Hexie/Goal Agents, AI tool connectors, Slack app, Frontend observability,
-      Markers, Team query history UI, Live tail, Refinery, Telemetry Pipeline,
+      Markers, Team query history UI, Refinery, Telemetry Pipeline,
       Kubernetes/eBPF/CI-CD, Terraform provider);
     - Micromegas cells link to the existing docs pages the issue cites (`../grafana/index.md`,
       `../admin/mcp.md`, `../query-guide/query-audit-log.md`) with relative links, so `--strict`
@@ -147,7 +147,7 @@ between `## Cost comparison` and `## Qualitative differences`.
   - A closing paragraph, from the issue's suggested framing, says which gaps:
     - need real design work: cross-service traces, and data fresh within seconds;
     - could be built on what exists: BubbleUp-style comparison, alerts and SLOs, markers, a
-      service map, live tail;
+      service map;
     - are out of scope by philosophy: a sampling proxy and a managed pipeline;
     - are large separate investments: browser and mobile RUM, and an in-app AI agent.
     It links `../when-to-use/index.md` for the general limits.
