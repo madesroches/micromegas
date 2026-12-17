@@ -49,7 +49,7 @@ breakage below was actually seen, not guessed from the changelog.
    are unchanged and still stream, but the string assertions in
    `rust/analytics/tests/ordered_aggregation_spike_tests.rs`,
    `rust/analytics/tests/log_stats_ordering_tests.rs` and
-   `rust/analytics/tests/sql_batch_view_merge_ordering_tests.rs` fail (11 tests).
+   `rust/analytics/tests/sql_batch_view_merge_ordering_tests.rs` fail (8 tests).
 6. **Behavior change, contradictory-range folding** (upstream apache/datafusion 26132, "simplify
    contradictory ranges across AND/OR predicates"). View-definition validation
    (`rust/analytics/src/lakehouse/view_definition.rs:670-674`) plans the extract query over the
@@ -108,11 +108,20 @@ if let LogicalPlan::EmptyRelation(empty) = extract_df.clone().into_optimized_pla
 
 This runs the logical optimizer only. It doesn't plan physically, so it triggers no scans.
 
-The SQL surface is unchanged. No view schema, UDF or UDTF signature is touched. `SCHEMA_VERSION`
-and `partition_format_version` stay as they are: the arrow 59→60 crossing keeps the existing
-parquet footer readable. Commit 084df5535 (the DataFusion 55.1 / arrow 59 bump) is the precedent
-for leaving `partition_format_version` unchanged. The `partition_metadata` tests cover the
-metadata load path only; the cross-version check is the procedure in Manual Verification.
+The queryable schemas and UDF/UDTF signatures are unchanged, and so are `SCHEMA_VERSION` and
+`partition_format_version`: the arrow 59→60 crossing keeps the existing parquet footer readable.
+Commit 084df5535 (the DataFusion 55.1 / arrow 59 bump) is the precedent for leaving
+`partition_format_version` unchanged. The `partition_metadata` tests cover the metadata load path
+only; the cross-version check is the procedure in Manual Verification.
+
+**Schema-hash cutover.** arrow-schema 60 changes `impl Hash for Field`, so the file-schema hash of
+every `SqlBatchView` changes under the bump, and partition lookup filters on the exact hash. The
+affected set is the built-in `processes` (`processes_view.rs:73`), `streams` (`streams_view.rs:59`)
+and `log_stats` views plus user (DDL) materialized views. `blocks`, `log_entries`, `measures` and
+the other views use constant hashes and are unaffected. The cutover is accepted, as earlier hash
+bumps were (CHANGELOG.md:791): old partitions of the affected views become invisible until
+rebuilt, the daemon refills its trailing window on its own, and older ranges are retired with
+`retire_incompatible_partitions` and rebuilt with `materialize_partitions`.
 
 ## Implementation Steps
 1. **Main workspace versions** (`rust/Cargo.toml`): `arrow`, `arrow-flight`, `arrow-ipc` and
@@ -148,13 +157,12 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
 8. **cargo-deny** (`rust/deny.toml` `bans.skip`): add `atoi`, `lock_api`, `nix`, `parking_lot`,
    `parking_lot_core`, `spin`, `zstd` and `zstd-safe` under a comment naming arrow 60 /
    object_store 0.14 / DataFusion 56 as the source. Remove `wasm-streams`, and narrow the
-   `reqwest` comment to `oauth2` alone. Re-run `cargo deny check` for both trees and adjust if the
-   wasm tree reports differently. In `rust/.cargo/audit.toml`, delete the `RUSTSEC-2026-0194` and
+   `reqwest` comment to `oauth2` alone. In `rust/.cargo/audit.toml`, delete the `RUSTSEC-2026-0194` and
    `RUSTSEC-2026-0195` ignores (quick-xml 0.39.4 via object_store 0.13.2) and their comment block,
    since the bump resolves quick-xml 0.42.0. In both that file and
    `rust/datafusion-wasm/.cargo/audit.toml`, also remove the `RUSTSEC-2026-0542` (humantime 2.3.0)
    ignore and the humantime wording in its comment block, since humantime leaves both lockfiles
-   with object_store 0.14. Then confirm `cargo audit` passes in both trees.
+   with object_store 0.14.
 9. **datafusion-wasm** (`rust/datafusion-wasm/Cargo.toml`): `arrow = "60.2"`, `datafusion =
    "56.0"`, then `cargo update -p datafusion -p arrow` in that directory. Run
    `python3 build/check_wasm_deps.py` from the repo root. Regenerate the checked-in bindings
@@ -162,16 +170,21 @@ metadata load path only; the cross-version check is the procedure in Manual Veri
 10. **CI mirror**: `cargo fmt`, `python3 build/rust_ci.py native` and `python3 build/rust_ci.py wasm`.
 11. **`log_stats` schema-hash test**: in `rust/analytics/tests/log_stats_ordering_tests.rs`, add a
     no-DB test that builds `log_stats` offline (lazy `PgPool` plus in-memory object store, as the
-    existing tests do) and asserts `get_file_schema_hash()` equals the bytes recorded on `main`
-    before the bump (run the same test body on `main` to record them; precedent is the hash pin
-    at `sql_view_test.rs:230-231`). The pinned value follows the pending decision on the arrow 60
-    `Field` Hash change. That existing pin in `rust/analytics/tests/sql_view_test.rs` (a
-    test-local view, `#[ignore]` live-DB, so CI won't catch drift) follows the same decision:
-    unchanged if the old bytes are preserved, updated to the new bytes if the cutover is accepted.
+    existing tests do) and asserts `get_file_schema_hash()` equals the post-bump bytes, as a drift guard (precedent is the
+    hash pin at `sql_view_test.rs:230-231`). Run the same test body on `main` once to record its
+    bytes, only to confirm the change: they must differ from the post-bump pin. Update the existing
+    pin at `rust/analytics/tests/sql_view_test.rs:230-231` (a test-local view, `#[ignore]` live-DB,
+    so CI never runs it) to its new bytes, computed offline the same way: build that view's schema
+    with no DB and print `get_file_schema_hash()` on the bumped build.
 12. **CHANGELOG** (handled by the `pr` stage): one `**Dependencies:**` bullet under `## Unreleased`
     naming the version moves and the validation fix for sorted materialized views. It also says
     that `CREATE MATERIALIZED VIEW` now rejects an extract query whose filters are contradictory
-    (it could never produce a row), and otherwise states "No SQL changes". Add a **Minor breaking change** clause: the `arrow`, `arrow_flight`, `datafusion`
+    (it could never produce a row). It also carries an **Operational note** modeled on
+    CHANGELOG.md:791: the `processes`, `streams`, `log_stats` and user materialized-view
+    file-schema hashes change with arrow 60, so their old partitions become invisible until
+    rebuilt; the daemon refills its trailing window on its own, and older ranges need
+    `retire_incompatible_partitions` plus `materialize_partitions` (`log_stats` with a small
+    delta, e.g. 3600). No queryable schema or signature changes. Add a **Minor breaking change** clause: the `arrow`, `arrow_flight`, `datafusion`
     and `object_store` re-exports in `rust/public/src/lib.rs` move major versions,
     `TableProvider::scan` implementations take `Option<&[usize]>`, and `GetResult` literals need
     the new `extensions` field (object_store 0.14).
@@ -224,20 +237,17 @@ Needs a live stack with partitions written by the pre-bump build, so it is not a
    `micromegas-query "SELECT time, level, msg FROM log_entries LIMIT 10" --begin 24h`. Optionally
    re-run `test_blocks_query` and `python/micromegas/tests/test_ddl_materialized_view.py` as a
    new-build DDL check only.
+6. Cutover check: on the bumped build, `list_incompatible_partitions` (python admin helper) should
+   list the old `processes`/`streams`/`log_stats` partitions. Follow the CHANGELOG recipe
+   (`retire_incompatible_partitions`, then `materialize_partitions('log_stats', begin, end, 3600)`)
+   and confirm `log_stats` returns data for the pre-bump range.
 Expected: all queries succeed with no parquet footer or metadata errors in `/tmp/analytics.log`.
-`log_stats` hash stability is covered by step 11.
+The `log_stats` hash pin is covered by step 11.
 
 ## Decisions
 - User decision: don't accept a DDL whose extract is trivially empty. Fix item 6 by giving validation a non-degenerate range rather than exempting `EmptyExec` from `assert_ordering_satisfied`, and reject (not just warn) an extract that still optimizes to an empty relation.
 - Pin arrow/parquet `60.2` and object_store `0.14.3`, the resolved versions, not the `60.1` / `0.14.2` floors.
+- Accept the arrow 60 schema-hash cutover with a CHANGELOG Operational note, following earlier hash bumps (CHANGELOG.md:791); no version-stable hasher.
 
 ## Open Questions
-- arrow-schema 60 changed `impl Hash for Field`, so `SqlBatchView` and `export_log_view`
-  `file_schema_hash` values (`sql_batch_view.rs:332`, `export_log_view.rs:208`) change under the
-  bump, and partition lookup filters on the exact hash. Do we (a) accept the change and document a
-  one-time cutover in the CHANGELOG (old `log_stats` and user materialized-view partitions drop out
-  until admins run `retire_incompatible_partitions` and backfill with `materialize_partitions`), or
-  (b) add a version-stable schema-hash helper that reproduces the arrow-59 bytes? The code can't
-  settle it: there is no version-stable hasher and no precedent for a dependency-driven hash
-  change. The Design paragraph's claim that existing partitions stay usable depends on the answer,
-  as does step 11's pinned value.
+None.
