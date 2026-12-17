@@ -55,9 +55,11 @@ docs.honeycomb.io/get-started/manage-costs/how-honeycomb-calculates-usage.
   events/year, priced by sales, and "volume discounts available". Enterprise is exempt from
   throttling; overage handling depends on the order form.
 - **Free:** 20M events and 100M metric data points per month.
-- **Retention:** events and logs 60 days (fixed); time-series metrics 13 months by default.
-- **Other:** Telemetry Pipeline from $0.10/GB; Private Cloud (single-tenant, in the customer's
-  AWS account, Honeycomb-managed or self-managed) is an Enterprise option.
+- **Retention:** events and logs 60 days (fixed); time-series metrics 13 months by default. The
+  path past 60 days is an Enterprise add-on that rehydrates archived data from the customer's own S3.
+- **Other:** Telemetry Pipeline from $0.10/GB; Private Cloud (AWS only; Honeycomb-managed or
+  self-managed, single- or multi-tenant, optionally in the customer's own AWS account) is an
+  Enterprise option.
 - Pricing is per event, not per byte, so the measured billing sizes don't apply. Only event and
   data-point counts are used, as the shared methodology requires.
 
@@ -116,9 +118,10 @@ between `## Cost comparison` and `## Qualitative differences`.
   - the legacy $1.30 rate and its 2026-12-31 grace period, in one sentence.
 - **`## What's included and what's billed separately`.**
   - Included: unlimited seats and querying; metric data points at 5 per event; 60-day event and
-    13-month by default metric retention.
+    13-month metric retention (by default).
   - Plan limits: the Pro tier range, Free plan limits and the Enterprise base allowance.
-  - Billed separately: Telemetry Pipeline (from $0.10/GB) and Enterprise add-ons.
+  - Billed separately: Telemetry Pipeline (from $0.10/GB) and Enterprise add-ons, including
+    archive rehydration from your own S3, the path past 60 days (unpublished price).
   - Traces: every span is an event, priced in the with-traces figure.
 - **`## Cost comparison`.** The standard three-row table: logs + metrics ~$82,800 (60-day event
   retention); with traces ~$930,300 (60-day, Pro rate extrapolated); ratio ~75× / ~846×.
@@ -154,8 +157,8 @@ between `## Cost comparison` and `## Qualitative differences`.
   - Platform philosophy: exploratory debugging of high-cardinality data (BubbleUp, heatmaps,
     SLOs) and AI features, against a SQL lakehouse.
   - User access: unlimited seats on both sides, so seats are no differentiator.
-  - Control and data ownership: Private Cloud runs single-tenant in your own AWS account, which
-    narrows the gap. It is an Enterprise option and can be Honeycomb-managed or self-managed in your own AWS account.
+  - Control and data ownership: Private Cloud, an Enterprise option on AWS, can run in your own
+    AWS account, Honeycomb-managed or self-managed, which narrows the gap.
 - **`## Sources`.** Exactly four: honeycomb.io/pricing (plans and comparison table),
   docs.honeycomb.io/get-started/honeycomb/2026-pro-plan-changes,
   docs.honeycomb.io/get-started/manage-costs/how-honeycomb-calculates-usage and
@@ -177,7 +180,8 @@ between `## Cost comparison` and `## Qualitative differences`.
   - "the six vendors" becomes "the seven vendors".
   - The logs + metrics range stays ~5.6× (Elastic) to ~82× (New Relic), since Honeycomb's
     ~75× falls inside it.
-  - The with-traces range becomes ~48× (Elastic) to ~846× (Honeycomb).
+  - The with-traces range becomes ~48× (Elastic) to ~846× (Honeycomb, extrapolating its Pro rate
+    past the 750M-event ceiling).
 - `*Last reviewed: October 2026*` stays.
 
 ### Other listings
@@ -189,7 +193,8 @@ between `## Cost comparison` and `## Qualitative differences`.
   ~$82,800/month for logs and metrics (60-day event retention, Pro rate extrapolated),
   ~75× Micromegas; ~$930,300/month with traces (60-day, Pro rate extrapolated), ~846×`.
 - `README.md` line 60: "six SaaS vendors" becomes "seven SaaS vendors".
-- `mkdocs/docs/when-to-use/index.md` line 182: add Honeycomb to the vendor list.
+- `mkdocs/docs/when-to-use/index.md` line 182: add Honeycomb to the vendor list and delete
+  "rather than a feature list" from the sentence.
 
 ## Implementation Steps
 
@@ -198,7 +203,8 @@ between `## Cost comparison` and `## Qualitative differences`.
 2. Edit `mkdocs/docs/when-to-use/saas-vendors.md`: the At a glance row, the table note,
    `description:`, the intro and the TL;DR.
 3. Edit `mkdocs/mkdocs.yml` (nav), `welcome/public/llms.txt`, `README.md` line 60 and
-   `mkdocs/docs/when-to-use/index.md` line 182.
+   `mkdocs/docs/when-to-use/index.md` line 182 (vendor list and the "rather than a feature list"
+   wording).
 4. Run `mkdocs build --strict` from `mkdocs/`. Grep the built
    `site/cost-comparisons/honeycomb/index.html`: its `<title>` must start with "Honeycomb Pricing
    and Cost Breakdown vs. Micromegas", and it must have a `<meta name="description">` tag.
@@ -242,6 +248,7 @@ Rendered output has to be eyeballed:
 - Metrics are priced as event-equivalents, `max(events, points/5)`, neither ignored nor summed.
 - The linear Pro rate is extrapolated past 750M events rather than shown as n/a.
 - The feature comparison lives on the pricing page, not a separate page.
+- Web fact-check on 2026-12-17 corrected Private Cloud tenancy (single- or multi-tenant) and added the Enterprise archive-rehydration add-on as the path past 60-day retention; neither changes the figures.
 
 ## Open Questions
 
