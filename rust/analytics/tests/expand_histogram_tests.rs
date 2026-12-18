@@ -231,7 +231,7 @@ async fn test_expand_histogram_projection() {
 
     // Project only the count column (index 1)
     let plan = provider
-        .scan(&state, Some(&vec![1]), &[], None)
+        .scan(&state, Some(&[1]), &[], None)
         .await
         .expect("scan failed");
 

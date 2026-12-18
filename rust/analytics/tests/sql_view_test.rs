@@ -227,7 +227,7 @@ async fn test_log_summary_view(
         Field::new("nb_trace", DataType::Int64, true),
     ]));
     assert_eq!(log_summary_view.get_file_schema(), ref_schema);
-    let ref_schema_hash: Vec<u8> = vec![142, 68, 229, 9, 9, 34, 74, 203];
+    let ref_schema_hash: Vec<u8> = vec![229, 137, 45, 86, 91, 61, 173, 60];
     assert_eq!(log_summary_view.get_file_schema_hash(), ref_schema_hash);
     let end_range = Utc::now().duration_trunc(TimeDelta::minutes(1))?;
     let begin_range = end_range - (TimeDelta::minutes(3));

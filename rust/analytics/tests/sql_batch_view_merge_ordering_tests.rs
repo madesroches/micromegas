@@ -5,7 +5,7 @@
 //!   *logical* plan carries no `Sort` node above the merge query, even though the same view's
 //!   `merge_partitions` (through its `ordered_merger`) does apply one internally
 //! - the user-query-path plan shape (the memory reasoning and the "No ceiling on k" trade-off
-//!   both depend on it): no `SortExec`, `ordering_mode=Sorted`, and the order-preserving
+//!   both depend on it): no `SortExec`, `group_clustering_mode=Full`, and the order-preserving
 //!   `RepartitionExec(Hash(...), preserve_order=true)` splitting k declared per-file groups into
 //!   `target_partitions` byte-range groups once `target_partitions` is pinned above k
 
@@ -423,7 +423,7 @@ async fn user_query_path_stays_streaming_with_target_partitions_pinned_above_k()
         "the user-query path must stay streaming with no blocking Sort, got:\n{plan_str}"
     );
     assert!(
-        plan_str.contains("ordering_mode=Sorted"),
+        plan_str.contains("group_clustering_mode=Full"),
         "expected order-aware aggregation from the declared per-file scan ordering, got:\n{plan_str}"
     );
     assert!(

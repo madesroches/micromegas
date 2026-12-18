@@ -33,9 +33,9 @@ micromegas-transit = { path = "transit", version = "0.35.0" }
 micromegas = { path = "public", version = "0.35.0" }
 
 anyhow = "1.0"
-arrow = { version = "59.2", default-features = false }
-arrow-flight = { version = "59.2", features = ["flight-sql-experimental"] }
-arrow-ipc = { version = "59.2", features = ["lz4"] }
+arrow = { version = "60.2", default-features = false }
+arrow-flight = { version = "60.2", features = ["flight-sql"] }
+arrow-ipc = { version = "60.2", features = ["lz4"] }
 async-stream = "0.3"
 async-trait = "0.1"
 axum = "0.8"
@@ -50,7 +50,7 @@ colored = { version = "3" }
 colorous = "1.0"
 criterion = "0.5"
 ctrlc = "3.2.0"
-datafusion = "55.1"
+datafusion = "56.0"
 datasketches = { version = "0.5", features = ["hll"] }
 flate2 = "1.0"
 foyer = "0.22"
@@ -69,14 +69,14 @@ log = { version = "0.4", features = ["std"] }
 lz4 = "1.23"
 memoffset = "0.9"
 moka = { version = "0.12", features = ["future"] }
-object_store = { version = "0.13", features = ["aws", "azure", "gcp"] }
+object_store = { version = "0.14.3", features = ["aws", "azure", "gcp"] }
 once_cell = "1.7.2"
 openidconnect = "4.0"
 opentelemetry = "0.32"
 opentelemetry-appender-tracing = "0.32"
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry_sdk = "0.32"
-parquet = { version = "59.2", features = ["async"] }
+parquet = { version = "60.2", features = ["async"] }
 pin-project = "1.1"
 proc-macro2 = "1.0"
 prost = { version = "0.14" }

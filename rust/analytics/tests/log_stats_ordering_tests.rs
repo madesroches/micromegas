@@ -27,6 +27,7 @@ use micromegas_analytics::lakehouse::read_scope::CallerContext;
 use micromegas_analytics::lakehouse::reader_factory::ReaderFactory;
 use micromegas_analytics::lakehouse::runtime::make_runtime_env;
 use micromegas_analytics::lakehouse::session_configurator::NoOpSessionConfigurator;
+use micromegas_analytics::lakehouse::sql_batch_view::SqlBatchView;
 use micromegas_analytics::lakehouse::sql_partition_spec::plan_sorted_extract;
 use micromegas_analytics::lakehouse::view::{View, ViewMetadata};
 use micromegas_analytics::lakehouse::view_factory::{ViewFactory, ViewMaker};
@@ -77,14 +78,13 @@ fn make_certifying_partition(file_path: &str, index: i64) -> Partition {
     }
 }
 
-#[tokio::test]
-async fn log_stats_merge_query_stays_a_streaming_kway_merge() {
-    let lakehouse = make_offline_lakehouse_context().await;
-
-    // log_stats' extract query reads FROM log_entries, so make_log_stats_view's own schema
-    // resolution (SqlBatchView::new) needs that table resolvable -- this fixture factory mirrors
-    // the seeded `lakehouse_view_set_definitions` row's dependency on `log_entries`, the same way
-    // `ViewRegistry` resolves it in production.
+/// Builds the shipped `log_stats` view offline.
+///
+/// log_stats' extract query reads FROM log_entries, so make_log_stats_view's own schema
+/// resolution (SqlBatchView::new) needs that table resolvable -- this fixture factory mirrors
+/// the seeded `lakehouse_view_set_definitions` row's dependency on `log_entries`, the same way
+/// `ViewRegistry` resolves it in production.
+async fn make_offline_log_stats_view(lakehouse: &LakehouseContext) -> SqlBatchView {
     let log_view_maker = LogViewMaker {};
     let log_entries_view = log_view_maker
         .make_view("global")
@@ -92,13 +92,34 @@ async fn log_stats_merge_query_stays_a_streaming_kway_merge() {
     let mut view_factory = ViewFactory::new(vec![log_entries_view]);
     view_factory.add_view_set(String::from("log_entries"), Arc::new(LogViewMaker {}));
 
-    let view = make_log_stats_view(
+    make_log_stats_view(
         lakehouse.runtime().clone(),
         lakehouse.lake().clone(),
         Arc::new(view_factory),
     )
     .await
-    .expect("make_log_stats_view");
+    .expect("make_log_stats_view")
+}
+
+/// Partition lookup filters on the exact file-schema hash, which is derived from the Arrow
+/// schema's `Hash` impl. An Arrow upgrade that changes that impl silently orphans every
+/// already-written `log_stats` partition, so a change here must be a deliberate, documented
+/// cutover.
+#[tokio::test]
+async fn log_stats_file_schema_hash_is_pinned() {
+    let lakehouse = make_offline_lakehouse_context().await;
+    let view = make_offline_log_stats_view(&lakehouse).await;
+    assert_eq!(
+        view.get_file_schema_hash(),
+        vec![159, 35, 205, 224, 130, 130, 143, 113],
+        "log_stats file-schema hash drifted; existing partitions become invisible until rebuilt"
+    );
+}
+
+#[tokio::test]
+async fn log_stats_merge_query_stays_a_streaming_kway_merge() {
+    let lakehouse = make_offline_lakehouse_context().await;
+    let view = make_offline_log_stats_view(&lakehouse).await;
 
     let partitions = vec![
         make_certifying_partition("a.parquet", 0),
@@ -147,14 +168,14 @@ async fn log_stats_merge_query_stays_a_streaming_kway_merge() {
     let plan_str = displayable(plan.as_ref()).indent(true).to_string();
 
     // `GROUP BY` gained a fifth key, `audience`, which isn't part of the declared scan ordering,
-    // so DataFusion now plans this as `PartiallySorted` rather than fully `Sorted`. Both are
+    // so DataFusion now plans this with `Partial` rather than `Full` group clustering. Both are
     // still a streaming aggregation with no blocking sort -- the assertion that actually matters
     // is the absence of `SortExec` below.
     assert!(
-        plan_str.contains("ordering_mode=Sorted")
-            || plan_str.contains("ordering_mode=PartiallySorted"),
+        plan_str.contains("group_clustering_mode=Full")
+            || plan_str.contains("group_clustering_mode=Partial"),
         "expected order-aware aggregation over the declared (time_bin, process_id, level, target) \
-         ordering (Sorted or PartiallySorted, given the added `audience` GROUP BY key), got:\n{plan_str}"
+         ordering (Full or Partial group clustering, given the added `audience` GROUP BY key), got:\n{plan_str}"
     );
     assert!(
         !plan_str.contains("SortExec"),
@@ -204,11 +225,11 @@ async fn log_stats_extract_query_still_plans_through_the_sort_applying_helper() 
     .await
     .expect("make_session_context");
 
-    let now_str = Utc::now().to_rfc3339();
+    let insert_range = TimeRange::new(Utc::now(), Utc::now() + TimeDelta::hours(1));
     let sql = view
         .get_extract_query()
-        .replace("{begin}", &now_str)
-        .replace("{end}", &now_str);
+        .replace("{begin}", &insert_range.begin.to_rfc3339())
+        .replace("{end}", &insert_range.end.to_rfc3339());
     let df = ctx
         .sql(&sql)
         .await
@@ -218,7 +239,6 @@ async fn log_stats_extract_query_still_plans_through_the_sort_applying_helper() 
         ScanOrdering::PerFile { columns } => columns,
         other => panic!("expected log_stats to declare a PerFile scan ordering, got {other:?}"),
     };
-    let insert_range = TimeRange::new(Utc::now(), Utc::now() + TimeDelta::hours(1));
     plan_sorted_extract(
         df,
         Some(&declared_columns),

@@ -319,7 +319,7 @@ pub fn make_partitioned_execution_plan(
     schema: SchemaRef,
     reader_factory: Arc<ReaderFactory>,
     state: &dyn Session,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
     partitions: Arc<Vec<Partition>>,
@@ -385,7 +385,7 @@ fn build_unordered_or_concatenated_plan(
     schema: SchemaRef,
     reader_factory: Arc<ReaderFactory>,
     predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     limit: Option<usize>,
     non_empty_partitions: Vec<&Partition>,
     ordering: Option<(&[ScanSortColumn], OrderingBounds)>,
@@ -420,7 +420,7 @@ fn build_unordered_or_concatenated_plan(
     );
     let mut builder = FileScanConfigBuilder::new(object_store_url, source)
         .with_limit(limit)
-        .with_projection_indices(projection.cloned())?
+        .with_projection_indices(projection.map(<[usize]>::to_vec))?
         .with_file_groups(vec![file_group.into()]);
 
     if let Some((output_ordering, _)) = ordering
@@ -439,7 +439,7 @@ fn build_per_file_plan(
     schema: SchemaRef,
     reader_factory: Arc<ReaderFactory>,
     predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     limit: Option<usize>,
     non_empty_partitions: Vec<&Partition>,
     columns: &[ScanSortColumn],
@@ -468,7 +468,7 @@ fn build_per_file_plan(
     );
     let mut builder = FileScanConfigBuilder::new(object_store_url, source)
         .with_limit(limit)
-        .with_projection_indices(projection.cloned())?
+        .with_projection_indices(projection.map(<[usize]>::to_vec))?
         .with_file_groups(file_groups);
 
     if let Some(lex) = make_lex_ordering(&schema, columns)? {
@@ -480,7 +480,7 @@ fn build_per_file_plan(
 
 fn empty_exec(
     schema: SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::empty::EmptyExec;
     let projected_schema = if let Some(projection) = projection {

@@ -198,8 +198,8 @@ impl SqlBatchView {
     ///
     /// This is a three-item view-author contract:
     /// 1. Every declared sort column must appear among the merge query's `GROUP BY` keys (order
-    ///    within `GROUP BY` is irrelevant; extra keys degrade to `PartiallySorted`, not a blocking
-    ///    sort).
+    ///    within `GROUP BY` is irrelevant; extra keys degrade to partial group clustering, not a
+    ///    blocking sort).
     /// 2. Any enrichment join in the merge query must put the dimension table on the left and the
     ///    ordered stream on the right -- `CollectLeft` buffers its left (build) input and inherits
     ///    its output ordering from its right (probe) input, so the natural phrasing

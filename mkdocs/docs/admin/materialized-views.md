@@ -204,6 +204,8 @@ worse, never surface as an error at all — is caught immediately instead:
 - The merge query must plan against the extract query's schema, and its output columns must
   agree with it (names, types, and order — not nullability).
 - The count query must produce a single `count` column of integer type.
+- The extract query must not optimize to an always-empty result (for example contradictory
+  filters such as `level > 5 AND level < 3`), since the view could never materialize a row.
 - The count query must reference both `{begin}` and `{end}`; the merge query must reference
   `{source}`.
 - Neither the extract, merge, nor count query may call a volatile function (`now()`,

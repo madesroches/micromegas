@@ -25,15 +25,6 @@ ignore = [
     # tracked under #1246.
     "RUSTSEC-2023-0071",
 
-    # quick-xml 0.39.4 (via object_store 0.13.2): DoS in XML parsing of
-    # object-store list responses. Fix is quick-xml >=0.41.0, but
-    # object_store 0.13.2 pins ^0.39 and object_store is in turn pinned by
-    # datafusion 54. Cannot bump within semver today. Remove once datafusion
-    # bumps object_store to a release that pulls quick-xml >=0.41. Revisit when
-    # a fix ships; rollout tracked under #1246.
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
-
     # paste 1.0.15 (RUSTSEC-2024-0436): unmaintained, not a vulnerability.
     # Pulled transitively by the Arrow/Foyer stack (arrow-flight, foyer-memory)
     # as a proc-macro; there is no maintained drop-in and nothing to bump on
@@ -65,15 +56,13 @@ ignore = [
     # libsqlite3-sys >=0.39 or the lockfile drops sqlx-sqlite; tracked under #1774.
     "RUSTSEC-2026-0459",
 
-    # chrono 0.4.45 (RUSTSEC-2026-0543), chrono-tz 0.10.4 (RUSTSEC-2026-0555),
-    # humantime 2.3.0 (RUSTSEC-2026-0542): unmaintained, not vulnerabilities.
-    # All three come from the same upstream notice (chrono issue 1768) and no
-    # safe upgrade exists. arrow, parquet, datafusion, object_store and sqlx
+    # chrono 0.4.45 (RUSTSEC-2026-0543), chrono-tz 0.10.4 (RUSTSEC-2026-0555):
+    # unmaintained, not vulnerabilities. Both come from the same upstream
+    # notice (chrono issue 1768) and no safe upgrade exists. arrow, parquet, datafusion, object_store and sqlx
     # expose chrono types in their public APIs, so it stays in the tree even
     # if our own code moves to jiff. Remove once those upstreams drop chrono; migration tracked under #1800.
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
-    "RUSTSEC-2026-0542",
 
     # curve25519-dalek 4.1.3 (RUSTSEC-2026-0620): arithmetic bug in the
     # AVX-512 backend only. On 4.0.0-4.1.3 that backend requires a nightly

@@ -170,6 +170,7 @@ fn single_chunk_get_result(
         meta,
         range,
         attributes: Attributes::default(),
+        extensions: Default::default(),
     }
 }
 
