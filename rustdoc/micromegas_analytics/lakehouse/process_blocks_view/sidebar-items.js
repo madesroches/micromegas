@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["global_blocks_count","global_blocks_partitions"],"struct":["BlocksViewMaker","ProcessBlocksView"]};

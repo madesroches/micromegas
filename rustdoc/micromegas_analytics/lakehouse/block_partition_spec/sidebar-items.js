@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["BlockPartitionSpec","SkipBlockProcessor"],"trait":["BlockProcessor"],"type":["BlockProcessorMap"]};

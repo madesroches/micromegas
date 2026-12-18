@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["accessors","accumulator","expand","histogram_udaf","otel_codec","otel_merge","otel_to_jsonb","quantile","sum_histograms_udaf","variance"]};

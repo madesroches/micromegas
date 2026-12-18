@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["otel_histogram_from_exp_point","otel_histogram_from_point"],"struct":["OtelHistogramsBlockProcessor"]};
