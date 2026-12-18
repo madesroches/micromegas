@@ -70,6 +70,14 @@ async fn test_oidc_provider_creation() {
 /// verification) without a real IdP. Returns `(server, issuer_url)` -- `server` must be kept
 /// alive for as long as the provider under test may still fetch its JWKS/discovery document.
 async fn start_mock_issuer(keypair: &TestKeyPair) -> (MockServer, String) {
+    let public_key =
+        rsa::PublicKey::from_pkcs1_pem(&keypair.public_key_pem).expect("parsing test public key");
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.e_bytes());
+    start_mock_issuer_with_key(&n, &e).await
+}
+
+async fn start_mock_issuer_with_key(n: &str, e: &str) -> (MockServer, String) {
     let server = MockServer::start().await;
     let issuer = server.uri();
 
@@ -87,10 +95,6 @@ async fn start_mock_issuer(keypair: &TestKeyPair) -> (MockServer, String) {
         .mount(&server)
         .await;
 
-    let public_key = rsa::RsaPublicKey::from_pkcs1_pem(&keypair.public_key_pem)
-        .expect("parsing test public key");
-    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
     let jwks = serde_json::json!({
         "keys": [{
             "kty": "RSA",
@@ -159,6 +163,35 @@ async fn test_validated_context_has_no_memberships() {
 
     assert!(auth_ctx.memberships.is_empty());
     assert!(!auth_ctx.is_admin());
+}
+
+/// RSA parameter checks happen at decode time, so a JWKS key with a bad modulus must still
+/// make validation fail rather than be accepted.
+#[tokio::test]
+async fn test_malformed_jwks_key_fails_validation() {
+    let keypair = TestKeyPair::generate();
+    let (_server, issuer) = start_mock_issuer_with_key("AA", "AQAB").await;
+    let config = OidcConfig {
+        issuers: vec![OidcIssuer {
+            issuer: issuer.clone(),
+            audience: "test-audience".to_string(),
+        }],
+        jwks_refresh_interval_secs: 3600,
+        token_cache_size: 1000,
+        token_cache_ttl_secs: 300,
+    };
+    let provider = OidcAuthProvider::new(config)
+        .await
+        .expect("provider creation");
+
+    let token = create_valid_token(&keypair, &issuer, "test-audience", "user123", None);
+    let parts = bearer_request_parts(&token);
+    assert!(
+        provider
+            .validate_request(&parts as &dyn RequestParts)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
