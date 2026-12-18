@@ -52,7 +52,7 @@ Remaining duplicates after the bump, all from `openidconnect` 4.1.0 requiring `r
 - **Keep the PEM round-trip and port to `rsa 0.10`:** works but keeps a production `rsa` dependency and more code for no benefit.
 
 ## Decisions
-- Alert 751 stays dismissed (issue 1877 tracks the real fix).
+- AFK: Alert 751's GitHub state is left as-is (not reopened or dismissed by this work) and the work does not claim it is fixed; who approved the existing dismissal is not recorded, so a human can reopen it if desired (issue 1877 tracks the real fix).
 
 ## Documentation
 `CHANGELOG.md` only. No `mkdocs/` change.
@@ -60,6 +60,3 @@ Remaining duplicates after the bump, all from `openidconnect` 4.1.0 requiring `r
 ## Testing Strategy
 - Existing `micromegas-auth` unit and integration tests exercise JWK -> `DecodingKey` -> RS256 verification (`auth/tests/oidc_tests.rs`, `analytics-web-srv/tests/auth_integration.rs`); these existing non-ignored tests are the regression coverage for JWK `n`/`e` -> `DecodingKey` -> RS256 and for the `from_rsa_components` rewrite.
 - `cargo deny check licenses bans sources` and `cargo audit` as gates (steps 4-5).
-
-## Open Questions
-- Should Dependabot alert 751 be reopened? Project policy says never dismiss Dependabot alerts, but it was dismissed as a one-off exception tracked in issue 1877; the Decisions line "Alert 751 stays dismissed" does not record who approved it.
