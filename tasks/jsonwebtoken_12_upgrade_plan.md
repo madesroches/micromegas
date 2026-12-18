@@ -18,29 +18,30 @@ Earlier plans held this bump back because `multiple-versions = "deny"` in `rust/
 ### Dependency versions
 - `jsonwebtoken` to `12.0`, `openidconnect` to `4.1`.
 - Leave `hmac` at 0.12 and `sha2` at 0.10. Bumping `hmac` to 0.13 needs `sha2` 0.11 (the scratch build fails on mismatched `digest` versions), and gains nothing: `hmac` 0.12 stays in the tree through both `sqlx-postgres` -> `hkdf` and `openidconnect` 4.1.0 (which requires `hmac 0.12.1` and `sha2 0.10.6`), so the duplicate remains either way.
-- Replace the direct `rsa` dependency in production code with `DecodingKey::from_rsa_components(n, e)`, which takes the base64url `n`/`e` strings straight from the JWK. This deletes the base64 decode, `BigUint`, `RsaPublicKey` and PEM round-trip in `jwk_to_decoding_key`, and sidesteps the `rsa 0.10` API change (`rsa::BigUint` no longer exists at the crate root). `from_rsa_components(&str, &str)` exists in 12.0.0 and uses the same base64url (no pad) engine as the current code. Malformed keys now fail at `decode` instead of at key build (`RsaPublicKey::new` used to validate); the token is still rejected because the key loop in `oidc.rs` (488-500) collects both into `key_error`.
-- Keep `rsa` only as a dev-dependency for test key generation, moved to `0.10` (port `OsRng`/`RsaPrivateKey::new` call sites to the new `rand_core` API) so the tests run against the same `rsa` that `jsonwebtoken` links. Making it a dev-dependency also means no production binary links a direct `rsa`.
+- Replace the direct `rsa` dependency in production code with `DecodingKey::from_rsa_components(n, e)`, which takes the base64url `n`/`e` strings straight from the JWK. This deletes the base64 decode, `BigUint`, `RsaPublicKey` and PEM round-trip in `jwk_to_decoding_key`, and sidesteps the `rsa 0.10` API change (`rsa::BigUint` no longer exists at the crate root). `from_rsa_components(&str, &str)` exists in 12.0.0 and uses the same base64url (no pad) engine as the current code. Invalid RSA parameters (well-formed base64) now fail at `decode` instead of at key build (`RsaPublicKey::new` used to validate); bad base64 still fails in `from_rsa_components`, which returns `Result` (keep a `map_err`). The token is still rejected because the key loop in `oidc.rs` (488-500) collects both into `key_error`.
+- Keep `rsa` only as a dev-dependency for test key generation, moved to `0.10` so the tests run against the same `rsa` that `jsonwebtoken` links. Making it a dev-dependency also means no production binary links a direct `rsa`.
+- Test key generation on `rsa 0.10`: `rsa::rand_core::OsRng` is gone and `RsaPrivateKey::new` takes a `TryCryptoRng` from `rand_core 0.10`. Use `RsaPrivateKey::new(&mut getrandom::SysRng, 2048)` with a dev-dependency `getrandom = { version = "0.4", features = ["sys_rng"] }` (already in `Cargo.lock` at 0.4.3 and already in `deny.toml` `bans.skip`). `RsaPrivateKey::generate()` is not used: it is fixed at 3072 bits and slows the tests. JWK fields use `PublicKeyParts::n_bytes()`/`e_bytes()` instead of `n().to_bytes_be()`/`e().to_bytes_be()` (trimmed big-endian, so `e` stays `AQAB`).
 
 ### deny.toml
 Remaining duplicates after the bump, all from `openidconnect` 4.1.0 requiring `rsa ^0.9.2` while `jsonwebtoken` 12 and the test code use `rsa 0.10`: `rsa`, `pkcs1`, `pkcs8`, `spki`, `der`, `pem-rfc7468`, `signature`. Plus `hmac` (0.12 via sqlx's `hkdf` and via `openidconnect` 4.1.0, 0.13 via `jsonwebtoken`). Add them to `bans.skip` as one commented group stating the removal condition ("an `openidconnect` release on `rsa ^0.10`"), `hmac` with its own comment naming both `sqlx-postgres` -> `hkdf` and `openidconnect`, removable only once both move. `sha2` is already in `bans.skip`.
 
 ### audit.toml
 - Remove the `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` ignores once `cargo audit` passes without them (verify, do not assume).
-- Keep `RUSTSEC-2023-0071`; refresh its comment: the path is now `openidconnect` only (`jsonwebtoken` and our direct dependency no longer bring in 0.9), and replace the stale "#1246" reference with "#1877". Removal condition unchanged.
+- Keep `RUSTSEC-2023-0071`; rewrite its comment: drop the stale sentences ("RsaPublicKey built from JWK n/e", "THREE paths ...", "moving jsonwebtoken and our direct dependency alone would leave two rsa versions", "signing path exists only in auth's tests"). Restate: the only path to `rsa 0.9` is `openidconnect`; `jsonwebtoken` and the test code (auth and `analytics-web-srv` tests sign) use `rsa 0.10`; the two `rsa` versions coexisting is the actual state. Replace the stale "#1246" reference with "#1877". Removal condition unchanged.
 
 ## Implementation Steps
-1. `rust/Cargo.toml`: bump `jsonwebtoken` and `openidconnect`; set `rsa = "0.10"` in `[workspace.dependencies]`; in `rust/auth/Cargo.toml` move `rsa.workspace = true` from `[dependencies]` to `[dev-dependencies]` (`analytics-web-srv` already lists it as a dev-dependency).
+1. `rust/Cargo.toml`: bump `jsonwebtoken` and `openidconnect`; set `rsa = "0.10"` and add `getrandom = { version = "0.4", features = ["sys_rng"] }` in `[workspace.dependencies]`; in `rust/auth/Cargo.toml` move `rsa.workspace = true` from `[dependencies]` to `[dev-dependencies]` and add `getrandom.workspace = true` there; add `getrandom.workspace = true` to `[dev-dependencies]` of `rust/analytics-web-srv/Cargo.toml` (it already lists `rsa`). In `rust/public/Cargo.toml:114-115`, delete the comment claiming `jsonwebtoken` and `rsa` are production dependencies.
 2. `rust/auth/src/oidc.rs`: rewrite `jwk_to_decoding_key` to use `from_rsa_components`; drop the `rsa` imports (`oidc.rs:9-10`); keep `base64`, still used at `oidc.rs:418`.
-3. Port test key generation to `rsa 0.10` in `auth/tests/test_utils.rs`, `auth/tests/oidc_tests.rs` and `analytics-web-srv/tests/auth_integration.rs`.
+3. Port test key generation to `rsa 0.10` (see Design): `RsaPrivateKey::new(&mut getrandom::SysRng, 2048)`, and `n_bytes()`/`e_bytes()` at `auth/tests/test_utils.rs:55-57`, `analytics-web-srv/tests/auth_integration.rs:176-178` and `209-211`, `auth/tests/oidc_tests.rs:92-93`.
 4. `rust/deny.toml`: add the skip groups above. `cargo deny check bans` must pass with no `unnecessary-skip` warning.
-5. `rust/.cargo/audit.toml`: drop the two ignores, refresh the `RUSTSEC-2023-0071` comment (including "#1246" -> "#1877"). `cargo audit` must pass.
+5. `rust/.cargo/audit.toml`: drop the two ignores, rewrite the `RUSTSEC-2023-0071` comment (including "#1246" -> "#1877"). `cargo audit` must pass.
 6. Run `cargo fmt`, `cargo clippy --workspace -- -D warnings`, `cargo test` for `micromegas-auth` and `analytics-web-srv`.
 7. `CHANGELOG.md` under Unreleased, `**Dependencies:**` entry: bumps, removal of the direct `rsa` production dependency, ignores cleared, the `rsa 0.9` residual via `openidconnect` remains, tracked in #1877. **Minor breaking change** clause only if a public `micromegas-auth` item changes (none expected). No SQL changes.
 8. Commit locally; push only on explicit instruction.
 
 ## Files to Modify
 - `rust/Cargo.toml`, `rust/Cargo.lock`
-- `rust/auth/Cargo.toml`, `rust/analytics-web-srv/Cargo.toml`
+- `rust/auth/Cargo.toml`, `rust/analytics-web-srv/Cargo.toml`, `rust/public/Cargo.toml` (delete the stale production-deps comment)
 - `rust/auth/src/oidc.rs`
 - `rust/auth/tests/test_utils.rs`, `rust/auth/tests/oidc_tests.rs`, `rust/analytics-web-srv/tests/auth_integration.rs`
 - `rust/deny.toml`, `rust/.cargo/audit.toml`
@@ -62,4 +63,3 @@ Remaining duplicates after the bump, all from `openidconnect` 4.1.0 requiring `r
 
 ## Open Questions
 - Should Dependabot alert 751 be reopened? Project policy says never dismiss Dependabot alerts, but it was dismissed as a one-off exception tracked in issue 1877; the Decisions line "Alert 751 stays dismissed" does not record who approved it.
-- Test key generation port to `rsa 0.10` (Design, Implementation step 3): `rsa::rand_core::OsRng` is gone, and `n().to_bytes_be()` becomes a `BoxedUint` with fixed-width `to_be_bytes()` (use `n_bytes()`/`e_bytes()` for JWK fields to get trimmed `AQAB`). Should option (a) be applied: dev-dep `getrandom = { version = "0.4", features = ["sys_rng"] }` with `RsaPrivateKey::new(&mut getrandom::SysRng, 2048)`, rather than (b) no new dep, `RsaPrivateKey::generate()` (3072-bit, slower tests)?
