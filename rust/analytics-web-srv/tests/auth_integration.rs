@@ -173,9 +173,8 @@ struct TestClaims {
 /// Starts a mock OIDC issuer serving discovery + a JWKS containing `public_key`, and signs a
 /// token with `private_key`.
 async fn start_mock_issuer_and_sign_token() -> (MockServer, String, String) {
-    let mut rng = rsa::rand_core::OsRng;
-    let private_key =
-        rsa::RsaPrivateKey::new(&mut rng, 2048).expect("generating test RSA private key");
+    let private_key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
+        .expect("generating test RSA private key");
     let public_key = private_key.to_public_key();
     let private_pem = private_key
         .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
@@ -204,11 +203,9 @@ async fn start_mock_issuer_and_sign_token() -> (MockServer, String, String) {
         .await;
 
     let public_key_parsed =
-        rsa::RsaPublicKey::from_pkcs1_pem(&public_pem).expect("parsing test public key");
-    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(public_key_parsed.n().to_bytes_be());
-    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(public_key_parsed.e().to_bytes_be());
+        rsa::PublicKey::from_pkcs1_pem(&public_pem).expect("parsing test public key");
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key_parsed.n_bytes());
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key_parsed.e_bytes());
     let jwks = serde_json::json!({
         "keys": [{
             "kty": "RSA",

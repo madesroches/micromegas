@@ -6,8 +6,6 @@ use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 use moka::future::Cache;
 use openidconnect::core::{CoreJsonWebKeySet, CoreProviderMetadata};
 use openidconnect::{HttpClientError, HttpRequest, HttpResponse, IssuerUrl, JsonWebKey};
-use rsa::pkcs1::EncodeRsaPublicKey;
-use rsa::{BigUint, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -311,28 +309,7 @@ fn jwk_to_decoding_key(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("JWK missing 'e' parameter"))?;
 
-    // Decode base64url encoded parameters
-    let n_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(n.as_bytes())
-        .map_err(|e| anyhow!("Failed to decode 'n': {e:?}"))?;
-    let e_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(e.as_bytes())
-        .map_err(|e| anyhow!("Failed to decode 'e': {e:?}"))?;
-
-    // Create RSA public key
-    let n_bigint = BigUint::from_bytes_be(&n_bytes);
-    let e_bigint = BigUint::from_bytes_be(&e_bytes);
-
-    let public_key = RsaPublicKey::new(n_bigint, e_bigint)
-        .map_err(|e| anyhow!("Failed to create RSA public key: {e:?}"))?;
-
-    // Convert to PEM format
-    let pem = public_key
-        .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
-        .map_err(|e| anyhow!("Failed to encode public key as PEM: {e:?}"))?;
-
-    // Create DecodingKey
-    jsonwebtoken::DecodingKey::from_rsa_pem(pem.as_bytes())
+    jsonwebtoken::DecodingKey::from_rsa_components(n, e)
         .map_err(|e| anyhow!("Failed to create decoding key: {e:?}"))
 }
 

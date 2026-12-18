@@ -8,21 +8,15 @@
 # the ignore as soon as a fix ships or the dependency drops the crate.
 [advisories]
 ignore = [
-    # rsa 0.9.10, in micromegas-auth. RUSTSEC-2023-0071 is the "Marvin"
-    # timing side-channel, which affects RSA *private-key* operations
-    # (decryption/signing). This crate only ever does public-key work:
-    # OIDC token signature *verification* (RS256 via jsonwebtoken decode,
-    # RsaPublicKey built from JWK n/e). The signing path exists only in
-    # auth's tests, so the vulnerable operation is not exercised in
-    # production. Low risk here on those grounds alone.
-    #
-    # rsa 0.10.0 is the patched release, but rsa enters via THREE paths --
-    # jsonwebtoken (rust_crypto feature), a direct dep in auth, and
-    # openidconnect (non-optional dependency). The latest openidconnect
-    # release, 4.1.0, still requires rsa ^0.9.2, so moving jsonwebtoken and
-    # our direct dependency alone would leave two rsa versions in the tree and
-    # the alert open. Remove once an openidconnect release requires rsa ^0.10;
-    # tracked under #1246.
+    # rsa 0.9.10 (RUSTSEC-2023-0071) is the "Marvin" timing side-channel,
+    # which affects RSA *private-key* operations (decryption/signing). The
+    # only path to rsa 0.9 is openidconnect, which does no private-key work
+    # here: OIDC token validation only verifies RS256 signatures with public
+    # keys. jsonwebtoken and the test code (auth and analytics-web-srv tests
+    # sign) use the patched rsa 0.10, so the two rsa versions coexist in the
+    # tree. The latest openidconnect release, 4.1.0, still requires
+    # rsa ^0.9.2. Remove once an openidconnect release requires rsa ^0.10;
+    # tracked under #1877.
     "RUSTSEC-2023-0071",
 
     # paste 1.0.15 (RUSTSEC-2024-0436): unmaintained, not a vulnerability.
@@ -36,17 +30,6 @@ ignore = [
     # defmt-macros; no maintained replacement and nothing to bump on our side.
     # Remove when the dependency drops it.
     "RUSTSEC-2026-0173",
-
-    # crypto-bigint 0.5.5 (RUSTSEC-2026-0387): constant-time timing variability.
-    # Fix is >=0.7.6, but it is pinned ^0.5 by elliptic-curve 0.13, which
-    # p256/p384 0.13 reach via jsonwebtoken 11.1.0 and openidconnect 4.0.1.
-    # openidconnect 4.1.0 and jsonwebtoken 12.0.0 clear the advisory (p256/p384
-    # 0.14), but are held back by `multiple-versions = "deny"` in deny.toml,
-    # since the bump duplicates rsa (0.9 and 0.10), hmac and signature. We only
-    # verify ES256/ES384 signatures over public keys, so no secret-dependent
-    # arithmetic runs in production. Remove once an openidconnect release on
-    # rsa ^0.10 lets the bump land without duplicate crates.
-    "RUSTSEC-2026-0387",
 
     # libsqlite3-sys 0.30.1 (RUSTSEC-2026-0459): lockfile-only. We do not
     # enable sqlx's `sqlite` feature, so no SQLite code is compiled or linked;
@@ -63,15 +46,4 @@ ignore = [
     # if our own code moves to jiff. Remove once those upstreams drop chrono; migration tracked under #1800.
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
-
-    # curve25519-dalek 4.1.3 (RUSTSEC-2026-0620): arithmetic bug in the
-    # AVX-512 backend only. On 4.0.0-4.1.3 that backend requires a nightly
-    # compiler plus a CPU with avx512ifma/avx512vl; we build on stable (pinned
-    # in rust-toolchain.toml), so it is never compiled in. Fix is >=5.1.0, but
-    # ed25519-dalek 2.2.0 pins ^4, and it is pulled in by jsonwebtoken 11.1.0
-    # and openidconnect 4.0.1. openidconnect 4.1.0 and jsonwebtoken 12.0.0 move
-    # to ed25519-dalek 3 but are held back by `multiple-versions = "deny"` in
-    # deny.toml (see RUSTSEC-2026-0387). Remove once an openidconnect release
-    # on rsa ^0.10 lets the bump land without duplicate crates.
-    "RUSTSEC-2026-0620",
 ]

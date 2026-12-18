@@ -111,9 +111,6 @@ tempfile = "3.14"
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
 
-# Note: jsonwebtoken and rsa are also used in production code for OIDC token validation
-# They're in regular dependencies, not just dev-dependencies
-
 [[test]]
 name = "http_gateway_tests"
 path = "tests/http_gateway_tests.rs"

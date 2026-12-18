@@ -6,7 +6,6 @@
 
 use chrono::{Duration, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use rsa::RsaPrivateKey;
 use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -52,9 +51,8 @@ pub struct TestKeyPair {
 impl TestKeyPair {
     /// Generate a new RSA key pair for testing
     pub fn generate() -> Self {
-        let mut rng = rsa::rand_core::OsRng;
-        let private_key =
-            RsaPrivateKey::new(&mut rng, 2048).expect("failed to generate RSA private key");
+        let private_key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
+            .expect("failed to generate RSA private key");
         let public_key = private_key.to_public_key();
 
         let private_pem = private_key

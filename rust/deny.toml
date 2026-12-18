@@ -101,6 +101,20 @@ skip = [
     # `oauth2` (via openidconnect) still depends on reqwest 0.12 while our own
     # crates and object_store are on 0.13
     "reqwest",
+    # openidconnect 4.1.0 still requires rsa ^0.9.2 while jsonwebtoken 12 and
+    # the test code use rsa 0.10. Remove once an openidconnect release moves
+    # to rsa ^0.10.
+    "rsa",
+    "pkcs1",
+    "pkcs8",
+    "spki",
+    "der",
+    "pem-rfc7468",
+    "signature",
+    # hmac 0.12 comes from sqlx-postgres (via hkdf), openidconnect, and auth's
+    # own `hmac = "0.12"` (oauth_state.rs); jsonwebtoken 12 uses 0.13. Remove
+    # once all three move to 0.13.
+    "hmac",
     # arrow 60 / object_store 0.14 / DataFusion 56 pull newer or older copies of
     # these than the rest of the tree
     "atoi",

@@ -87,10 +87,10 @@ async fn start_mock_issuer(keypair: &TestKeyPair) -> (MockServer, String) {
         .mount(&server)
         .await;
 
-    let public_key = rsa::RsaPublicKey::from_pkcs1_pem(&keypair.public_key_pem)
-        .expect("parsing test public key");
-    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+    let public_key =
+        rsa::PublicKey::from_pkcs1_pem(&keypair.public_key_pem).expect("parsing test public key");
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public_key.e_bytes());
     let jwks = serde_json::json!({
         "keys": [{
             "kty": "RSA",
