@@ -35,3 +35,8 @@ ignored = ["chrono", "getrandom", "micromegas-tracing", "wasm-bindgen-futures"]
 [profile.release]
 lto = true
 opt-level = "s"
+
+# The debug test wasm is >1 GB with DWARF, which headless Firefox on CI runners
+# fails to load before the wasm-bindgen-test timeout.
+[profile.dev]
+debug = false
