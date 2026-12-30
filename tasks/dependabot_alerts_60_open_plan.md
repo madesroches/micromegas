@@ -7,8 +7,8 @@ Clear all 60 open Dependabot alerts (issue #1879). They collapse to 11 packages 
 ecosystems: seven npm packages pinned in the root / `welcome` / `analytics-web-app` / `doc/*`
 lockfiles, `pyarrow` in the Python client, and three indirect Go modules in `grafana/go.mod`.
 Every advisory has a published patched version, so the fix is version bumps only — floor raises on
-existing `resolutions` / `overrides` entries, three new root resolutions, one Python constraint
-bump and a `go get`. No source change.
+existing `resolutions` / `overrides` entries, three new root resolutions plus `es-toolkit` entries
+in the two doc projects, one Python constraint bump and a `go get`. No source change.
 
 ## Current State (60 open alerts, 2026-12-30)
 
@@ -52,18 +52,11 @@ packages it does not declare directly in its own `resolutions` (or npm `override
 
 1. Raise the floors of the existing entries (`tar`, `minimatch`, `postcss-selector-parser`) to the
    patched versions in each manifest that declares them.
-2. Add the missing entries for the three transitive-only packages that no resolution covered:
+2. Add the missing entries for the four transitive-only packages that no resolution covered:
    `es-toolkit` `^1.53.1` in `doc/intro-micromegas` (`resolutions`) and
    `doc/high-frequency-observability` (`overrides`), and `papaparse` `^5.7.1`, `parse5` `^8.1.1`,
    `ua-parser-js` `^1.0.42` in the root `resolutions` block (alphabetical, as the block already is).
 3. Refresh each lockfile with `yarn install` (or `npm install` in the npm-only project).
-
-**`parse5` compatibility.** `parse5` 8 is ESM-only, but Node 22.12+ and 24+ can `require()` it,
-and jsdom 26.1.0 only calls `parse5.parse` / `parseFragment` / `serialize` / `serializeOuter` —
-all still exported by parse5 8.1.1 (verified in a scratch install: jsdom 26.1.0 on parse5 8.1.1
-parses, serializes and queries a document, and `@types/jsdom`'s only parse5 import,
-`Token.Location`, exists in parse5 8). The grafana jest suite runs on parse5 8 (see Testing
-Strategy).
 
 **Python.** `pyarrow`'s caret constraint moves from `^23.0.0` to `^26.0.1` (the only 26.x release;
 `^26.0.1` excludes the unpatched 26.0.0). pyarrow 26.0.1 ships cp311–cp315 wheels, covering both
@@ -73,7 +66,10 @@ CI matrix legs (3.11 and 3.14). Only `poetry lock` output changes; `micromegas` 
 **Go.** `go get` the three modules at their patched versions and `go mod tidy`. `otlptrace` v1.48.0
 and its `go.mod` require `go 1.26.0`, which `grafana/go.mod` already declares; pulling the
 exporters forward also lifts the rest of the `go.opentelemetry.io/otel` family from v1.47.0 to
-v1.48.0.
+v1.48.0, the direct `google.golang.org/grpc` from v1.83.2 to v1.85.0 (imported by
+`grafana/pkg/flightsql/*.go`), `github.com/grpc-ecosystem/grpc-gateway/v2` v2.30.0 → v2.34.0, adds
+`github.com/cenkalti/backoff/v7` v7.0.3, and lifts `golang.org/x/*`, `go.yaml.in/yaml/v3` and
+`google.golang.org/genproto/googleapis/{api,rpc}`.
 
 ## Implementation Steps
 1. Work on the current `1879-clear-the-60-open-dependabot-alerts` branch.
@@ -103,9 +99,10 @@ v1.48.0.
     (`analytics-web-app/yarn.lock` keeps `parse5@npm:7.3.0` for the auto-dismissed alert 767),
     `papaparse@npm:5.5.3` gone).
 11. Add one `CHANGELOG.md` entry under `## Unreleased`, in the style of the Dec 2026 security
-    entries: what was bumped in the JavaScript lockfiles (naming the floor changes and the three
-    new resolutions), `pyarrow` in the Python client, and the Otel exporters plus
-    `andybalholm/brotli` in the Grafana plugin's Go module, ending with `No SQL changes.`
+    entries: what was bumped in the JavaScript lockfiles (naming the floor changes, the three new
+    resolutions and the `es-toolkit` entries in the two doc projects), `pyarrow` in the Python
+    client, and in the Grafana plugin's Go module the Otel exporters, `google.golang.org/grpc`
+    v1.85.0 and `andybalholm/brotli`, ending with `No SQL changes.`
 12. Commit locally. Push or open a PR only on explicit instruction.
 
 ## Files to Modify
@@ -120,21 +117,16 @@ v1.48.0.
 - `grafana/go.mod`, `grafana/go.sum`
 - `CHANGELOG.md`
 
-## Trade-offs
-- **`parse5` via root resolution over bumping `jsdom`.** Bumping `jsdom` to 31.3.0 would satisfy
-  `parse5 ^8.1.1` naturally, but it is a major bump of the DOM jest and vitest run on, and
-  `jest-environment-jsdom` 30 (the latest) still declares `jsdom ^26.1.0`, so it would need a
-  resolution anyway. Forcing `parse5` alone keeps jsdom 26 and changes one leaf; jsdom 26's parse5
-  call surface is fully present in parse5 8.
-- **`papaparse` / `ua-parser-js` via resolution over bumping the Grafana SDK or faro.** Bumping
-  `@grafana/runtime`/`@grafana/ui`/`@grafana/data` out of 12.4.6 is a plugin-wide upgrade with its
-  own risk; the resolved 12.4.18 still pins `papaparse` 5.5.3, and `@grafana/faro-web-sdk` only
-  needs to reach 2.17.0 before pinning 1.0.42. A leaf resolution is the narrower change.
-- **`pyarrow` `^26.0.1` rather than `^27.0.0`.** The alert names 26.0.1 as patched; 27.0.0 is a
-  further major with no security need. Lowest patched keeps the bump reviewable.
-
 ## Decisions
-(none yet)
+- `parse5` 8.1.1 via a root resolution, keeping jsdom 26 (Node 22.12+ and 24 can `require()` the
+  ESM-only parse5 8, jsdom 26.1.0 only calls `parse` / `parseFragment` / `serialize` /
+  `serializeOuter`, and `@types/jsdom`'s sole parse5 import `Token.Location` all exist in 8);
+  bumping jsdom to 31.3.0 would be a major bump of the DOM jest and vitest run on, and
+  `jest-environment-jsdom` 30 still declares `jsdom ^26.1.0`.
+- `papaparse` `^5.7.1` and `ua-parser-js` `^1.0.42` via root resolutions rather than bumping the
+  Grafana SDK or faro: a leaf resolution is the narrower change, and `@grafana/runtime` /
+  `@grafana/ui` / `@grafana/data` 12.4.18 still pins `papaparse` 5.5.3.
+- `pyarrow` `^26.0.1` rather than `^27.0.0`: the lowest version the alerts name as patched.
 
 ## Documentation
 `CHANGELOG.md` only. No `mkdocs/` change.
@@ -145,8 +137,8 @@ the regression gate for the forced leaf overrides:
 
 - Each yarn project: `yarn install --immutable`, and `npm ci` in `doc/high-frequency-observability`,
   to prove the committed lockfiles are consistent with the manifests.
-- `python3 build/grafana_ci.py`: root `yarn install`, grafana `typecheck` (checks `@types/jsdom`
-  against parse5 8 types), `lint`, `test:ci` (jest on jsdom 26 + parse5 8), `build`, then Go
+- `python3 build/grafana_ci.py`: root `yarn install`, grafana `typecheck`, `lint`, `test:ci` (jest
+  on jsdom 26 + parse5 8), `build`, then Go
   `go vet`, `mage coverage` and `mage build` (the otel/brotli bump is compiled and exercised).
 - `python3 build/analytics_web_ci.py`: `yarn install`, `type-check`, `lint`, `test` (vitest on
   jsdom 26 + parse5 7.3.0, untouched), `build`.
@@ -164,7 +156,7 @@ own scan; every other check is automated above:
 
 ```
 gh api repos/madesroches/micromegas/dependabot/alerts --paginate --slurp \
-  -q '[.[][] | select(.state=="open")] | length'
+  | jq '[.[][] | select(.state=="open")] | length'
 ```
 
 Expected: `0` (alert 767 stays auto-dismissed, not open; #751 `rsa` is dismissed and tracked in
