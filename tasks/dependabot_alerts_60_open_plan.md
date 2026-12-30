@@ -38,10 +38,11 @@ Not in this batch: 767 (`parse5` in `analytics-web-app/yarn.lock`) is auto-dismi
 untouched — that project's `jsdom` 26 / `parse5` 7.3.0 pair is left as is.
 
 Latest releases at the time of writing, for reference: `tar` 8.2.3, `minimatch` 11.0.25+,
-`postcss-selector-parser` 7.1.8, `es-toolkit` 1.54.0, `parse5` 8.1.1, `papaparse` 5.7.1,
+`postcss-selector-parser` 7.2.1, `es-toolkit` 1.54.0, `parse5` 8.1.1, `papaparse` 5.7.2,
 `ua-parser-js` 1.0.42, `pyarrow` 27.0.0, `otel` v1.48.0, `brotli` v1.3.0. Floors are set to the
 patched versions the alerts name, per the precedent of
-`tasks/completed/dependabot_alerts_dec_2026_plan.md`; the resolver picks the newest in-range.
+`tasks/completed/dependabot_alerts_dec_2026_plan.md`; the resolver picks the newest in-range, so
+the lockfiles may land above the floor.
 
 ## Design
 
@@ -57,16 +58,12 @@ packages it does not declare directly in its own `resolutions` (or npm `override
    `ua-parser-js` `^1.0.42` in the root `resolutions` block (alphabetical, as the block already is).
 3. Refresh each lockfile with `yarn install` (or `npm install` in the npm-only project).
 
-**Why `parse5`, `papaparse` and `ua-parser-js` are root resolutions rather than parent bumps.**
-`@grafana/data` 12.4.6 through the latest 12.4.18 still pins `papaparse` to exactly `5.5.3`, and
-`@grafana/faro-web-sdk` up to 2.16.0 still pins `ua-parser-js` to exactly `1.0.41`; `jest-environment-jsdom`
-30.5.2 still depends on `jsdom ^26.1.0`, which pulls `parse5 ^7.2.1`. Overriding the leaf in the
-root `resolutions` block keeps the Grafana SDK and jest where they are and touches one lockfile
-entry each. `parse5` 8 is ESM-only, but Node 22.12+ and 24+ can `require()` it, and jsdom 26.1.0
-only calls `parse5.parse` / `parseFragment` / `serialize` / `serializeOuter` — all still exported
-by parse5 8.1.1 (verified in a scratch install: jsdom 26.1.0 on parse5 8.1.1 parses, serializes
-and queries a document, and `@types/jsdom`'s only parse5 import, `Token.Location`, exists in
-parse5 8). The jest and vitest suites are the real proof (see Testing Strategy).
+**`parse5` compatibility.** `parse5` 8 is ESM-only, but Node 22.12+ and 24+ can `require()` it,
+and jsdom 26.1.0 only calls `parse5.parse` / `parseFragment` / `serialize` / `serializeOuter` —
+all still exported by parse5 8.1.1 (verified in a scratch install: jsdom 26.1.0 on parse5 8.1.1
+parses, serializes and queries a document, and `@types/jsdom`'s only parse5 import,
+`Token.Location`, exists in parse5 8). The grafana jest suite runs on parse5 8 (see Testing
+Strategy).
 
 **Python.** `pyarrow`'s caret constraint moves from `^23.0.0` to `^26.0.1` (the only 26.x release;
 `^26.0.1` excludes the unpatched 26.0.0). pyarrow 26.0.1 ships cp311–cp315 wheels, covering both
@@ -95,14 +92,16 @@ v1.48.0.
 7. `doc/high-frequency-observability/package.json`: add `"es-toolkit": "^1.53.1"` to `overrides`;
    then `npm install` there (it is an npm project, `package-lock.json`).
 8. `python/micromegas/pyproject.toml`: `pyarrow = "^23.0.0"` → `pyarrow = "^26.0.1"`; then
-   `poetry lock` in `python/micromegas/`.
+   `poetry lock` and `poetry install` in `python/micromegas/`.
 9. `grafana/`:
    `go get go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.48.0 go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.48.0 github.com/andybalholm/brotli@v1.2.7`
    then `go mod tidy`.
 10. Confirm the result: `git diff --stat` touches only the manifests, six yarn.lock files,
     `package-lock.json`, `poetry.lock`, `go.mod`/`go.sum` and `CHANGELOG.md`; grep each lockfile
     for each package and confirm a single entry at or above the floor (no leftover second copy at
-    the old version, e.g. `tar@npm:8.1.1` gone, `parse5@npm:7.` gone, `papaparse@npm:5.5.3` gone).
+    the old version, e.g. `tar@npm:8.1.1` gone, `parse5@npm:7.` gone from the root `yarn.lock`
+    (`analytics-web-app/yarn.lock` keeps `parse5@npm:7.3.0` for the auto-dismissed alert 767),
+    `papaparse@npm:5.5.3` gone).
 11. Add one `CHANGELOG.md` entry under `## Unreleased`, in the style of the Dec 2026 security
     entries: what was bumped in the JavaScript lockfiles (naming the floor changes and the three
     new resolutions), `pyarrow` in the Python client, and the Otel exporters plus
@@ -150,21 +149,22 @@ the regression gate for the forced leaf overrides:
   against parse5 8 types), `lint`, `test:ci` (jest on jsdom 26 + parse5 8), `build`, then Go
   `go vet`, `mage coverage` and `mage build` (the otel/brotli bump is compiled and exercised).
 - `python3 build/analytics_web_ci.py`: `yarn install`, `type-check`, `lint`, `test` (vitest on
-  jsdom 26 + parse5 8), `build`.
+  jsdom 26 + parse5 7.3.0, untouched), `build`.
 - `welcome`: `yarn lint`, `yarn build`.
 - `doc/intro-micromegas`, `doc/notebooks`, `doc/unified-observability-for-games`: `yarn build`;
   `doc/high-frequency-observability`: `npm run build`. `es-toolkit` is only reached through
   `mermaid` at build time.
-- `python/micromegas`: `python3 build/python_ci.py 3.12` (hermetic pytest subset plus
-  `black --check`), against the relocked pyarrow.
+- `python/micromegas`: after `poetry install` (confirm `pyarrow.__version__` is `26.0.1`),
+  `python3 build/python_ci.py` with the local venv's interpreter version or no argument
+  (hermetic pytest subset plus `black --check`), against the relocked pyarrow.
 
 ## Manual Verification
 After merge, confirm Dependabot re-scans and the alerts close — the only check that needs GitHub's
 own scan; every other check is automated above:
 
 ```
-gh api repos/madesroches/micromegas/dependabot/alerts --paginate \
-  -q '[.[] | select(.state=="open")] | length'
+gh api repos/madesroches/micromegas/dependabot/alerts --paginate --slurp \
+  -q '[.[][] | select(.state=="open")] | length'
 ```
 
 Expected: `0` (alert 767 stays auto-dismissed, not open; #751 `rsa` is dismissed and tracked in
