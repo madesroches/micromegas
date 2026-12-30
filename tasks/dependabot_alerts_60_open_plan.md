@@ -113,7 +113,7 @@ v1.48.0, the direct `google.golang.org/grpc` from v1.83.2 to v1.85.0 (imported b
 - `parse5` 8.1.1 via a root resolution rather than bumping jsdom to 31.3.0 (jest-environment-jsdom 30 still declares `jsdom ^26.1.0`).
 - `papaparse` `^5.7.1` and `ua-parser-js` `^1.0.42` via root resolutions rather than bumping the
   Grafana SDK or faro: a leaf resolution is the narrower change, and `@grafana/runtime` /
-  `@grafana/ui` / `@grafana/data` 12.4.18 still pins `papaparse` 5.5.3.
+  `@grafana/ui` / `@grafana/data` 12.4.6 still pins `papaparse` 5.5.3.
 - `pyarrow` `^26.0.1` rather than `^27.0.0`: the lowest version the alerts name as patched.
 - Implementation: the `poetry.lock` header keeps its `Poetry 2.4.1` stamp; the local poetry is 2.3.2 and only that comment line differed from the committed lock.
 - Implementation: the otel v1.48.0 exporters replace `github.com/cenkalti/backoff/v5` with `v7` v7.0.3 rather than adding `v7` alongside it.
