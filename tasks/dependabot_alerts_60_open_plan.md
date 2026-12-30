@@ -26,14 +26,6 @@ in the two doc projects, one Python constraint bump and a `go get`. No source ch
 | `go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc` | go | v1.46.0 | **v1.48.0** | 795, 794, 793 | `grafana/go.mod` indirect |
 | `github.com/andybalholm/brotli` | go | v1.2.0 | **v1.2.7** | 792 | `grafana/go.mod` indirect |
 
-Alert numbers by group:
-- `tar` 8.1.1 — high: 774-779 (GHSA-q6pp-gp3x-fc7h), 780-785 (GHSA-qxp6-2fh7-hvwj); medium:
-  786-791 (GHSA-4fq2-59rh-c7cw), 797/802/806/810/817/822 (GHSA-5vw7-xqq4-x9hg); low:
-  796/801/805/809/816/821 (GHSA-9pfw-68pj-348w), 798/803/807/811/818/823 (GHSA-2h56-6pjq-xv8m),
-  799/804/808/812/819/825 (GHSA-q375-c72j-q2hj). Each GHSA is one alert per sha-256 yarn.lock
-  (`yarn.lock`, `welcome/`, `analytics-web-app/`, `doc/intro-micromegas/`, `doc/notebooks/`,
-  `doc/unified-observability-for-games/`).
-
 Not in this batch: 767 (`parse5` in `analytics-web-app/yarn.lock`) is auto-dismissed and stays
 untouched — that project's `jsdom` 26 / `parse5` 7.3.0 pair is left as is.
 
@@ -58,9 +50,9 @@ packages it does not declare directly in its own `resolutions` (or npm `override
    `ua-parser-js` `^1.0.42` in the root `resolutions` block (alphabetical, as the block already is).
 3. Refresh each lockfile with `yarn install` (or `npm install` in the npm-only project).
 
-**Python.** `pyarrow`'s caret constraint moves from `^23.0.0` to `^26.0.1` (the only 26.x release;
-`^26.0.1` excludes the unpatched 26.0.0). pyarrow 26.0.1 ships cp311–cp315 wheels, covering both
-CI matrix legs (3.11 and 3.14). Only `poetry lock` output changes; `micromegas` uses
+**Python.** `pyarrow`'s caret constraint moves from `^23.0.0` to `^26.0.1` (the only patched 26.x
+release; `^26.0.1` excludes the unpatched 26.0.0). pyarrow 26.0.1 ships cp311–cp315 wheels,
+covering both CI matrix legs (3.11 and 3.14). Only `poetry lock` output changes; `micromegas` uses
 `pyarrow.flight` and `pyarrow.ipc.open_stream`, both stable across 23→26.
 
 **Go.** `go get` the three modules at their patched versions and `go mod tidy`. `otlptrace` v1.48.0
@@ -118,11 +110,7 @@ v1.48.0, the direct `google.golang.org/grpc` from v1.83.2 to v1.85.0 (imported b
 - `CHANGELOG.md`
 
 ## Decisions
-- `parse5` 8.1.1 via a root resolution, keeping jsdom 26 (Node 22.12+ and 24 can `require()` the
-  ESM-only parse5 8, jsdom 26.1.0 only calls `parse` / `parseFragment` / `serialize` /
-  `serializeOuter`, and `@types/jsdom`'s sole parse5 import `Token.Location` all exist in 8);
-  bumping jsdom to 31.3.0 would be a major bump of the DOM jest and vitest run on, and
-  `jest-environment-jsdom` 30 still declares `jsdom ^26.1.0`.
+- `parse5` 8.1.1 via a root resolution rather than bumping jsdom to 31.3.0 (jest-environment-jsdom 30 still declares `jsdom ^26.1.0`).
 - `papaparse` `^5.7.1` and `ua-parser-js` `^1.0.42` via root resolutions rather than bumping the
   Grafana SDK or faro: a leaf resolution is the narrower change, and `@grafana/runtime` /
   `@grafana/ui` / `@grafana/data` 12.4.18 still pins `papaparse` 5.5.3.
