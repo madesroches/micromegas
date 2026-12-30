@@ -115,6 +115,8 @@ v1.48.0, the direct `google.golang.org/grpc` from v1.83.2 to v1.85.0 (imported b
   Grafana SDK or faro: a leaf resolution is the narrower change, and `@grafana/runtime` /
   `@grafana/ui` / `@grafana/data` 12.4.18 still pins `papaparse` 5.5.3.
 - `pyarrow` `^26.0.1` rather than `^27.0.0`: the lowest version the alerts name as patched.
+- Implementation: the `poetry.lock` header keeps its `Poetry 2.4.1` stamp; the local poetry is 2.3.2 and only that comment line differed from the committed lock.
+- Implementation: the otel v1.48.0 exporters replace `github.com/cenkalti/backoff/v5` with `v7` v7.0.3 rather than adding `v7` alongside it.
 
 ## Documentation
 `CHANGELOG.md` only. No `mkdocs/` change.

@@ -21,6 +21,7 @@
   },
   "overrides": {
     "dompurify": "^3.5.0",
+    "es-toolkit": "^1.53.1",
     "esbuild": "0.28.1",
     "katex": "^0.18.2",
     "lodash-es": "^4.17.23",
