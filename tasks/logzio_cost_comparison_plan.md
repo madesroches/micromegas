@@ -74,9 +74,6 @@ logz.io/platform/features/multi-tiered-storage, logz.io/platform/cloud-siem.
   demand at 1.4× the subscription rate. Volume discounts and multi-region hosting are
   negotiated. Prices are AWS us-east. 14-day free trial. Agentic Observability is billed at
   $10 per 1M tokens or per AI agent workflow/invocation.
-- **Tiers.** The pricing page no longer sells daily-volume tiers with 7/30/90-day retention
-  (as the issue assumed); the plan choice is Subscription or Consumption on the three
-  products. Retention is configured by buying extensions at the rates above.
 
 ## Estimate on the reference workload
 
@@ -143,7 +140,7 @@ differences`.
     metrics rate, and ~$109,000/month with traces at $0.30/GB/day.
   - Billed separately: retention extensions beyond 7 days at the per-GB per-day rates;
     overages at 1.4× the subscription rate; volume discounts by negotiation; prices are AWS
-    us-east and other regions cost more.
+    us-east and other regions and cloud providers vary in cost.
   - Traces: priced per span on the subscription card and per GB on the consumption card;
     priced in the with-traces figure above, not in the logs-and-metrics estimate.
 - **`## Cost comparison`.** The standard three-row table:
@@ -167,8 +164,8 @@ differences`.
     patterns, exceptions); PromQL querying and visualizations for metrics; SAML SSO, RBAC and
     the compliance certifications. Micromegas cells link the existing docs pages with
     relative links (`../grafana/index.md`, `../admin/mcp.md`,
-    `../web-app/notebooks/screens-as-code.md`, `../admin/authorization.md`), so `--strict`
-    validates them.
+    `../web-app/notebooks/screens-as-code.md`, `../admin/authorization.md`), so the strict
+    build validates them.
   - *Micromegas has a partial version*: alerting (Grafana plugin), access control (OIDC plus
     audience-based access control and groups, no SAML or roles), tracing UI (per-process
     trace views and flame graphs, no APM service map or trace comparison), log retention
@@ -210,8 +207,8 @@ differences`.
 - The note under the table: "Rates verified October 2026 (Honeycomb December 2026)" becomes
   "Rates verified October 2026 (Honeycomb December 2026, Logz.io January 2027)". Add one
   sentence: the Logz.io figures use the subscription rates, with 90-day logs priced as 7 days
-  hot plus the published cold-tier extension, and traces at 10-day retention, which Logz.io
-  does not extend.
+  hot plus the cold-tier extension published on the consumption card, and traces at 10-day
+  retention, which Logz.io does not extend.
 - `description:` and the intro sentence: add Logz.io; "seven" becomes "eight" in both places.
 - TL;DR: "the seven vendors" becomes "the eight vendors". Both ranges are unchanged — Logz.io
   (~18× / ~62×) falls inside ~5.6×–82× and ~48×–846×.
