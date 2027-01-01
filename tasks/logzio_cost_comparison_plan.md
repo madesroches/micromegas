@@ -29,7 +29,7 @@ page's.
 - `mkdocs/docs/when-to-use/saas-vendors.md` is the hub:
   - line 2 front matter `description:` names seven vendors;
   - line 7 (intro) says "seven commercial vendors";
-  - line 9 (TL;DR) says "the seven vendors" twice and quotes the logs+metrics range
+  - line 9 (TL;DR) says "the seven vendors" and quotes the logs+metrics range
     (~5.6× Elastic to ~82× New Relic) and the with-traces range (~48× Elastic to ~846×
     Honeycomb);
   - lines 17–25 the "At a glance" table, alphabetical, columns Vendor, Priced on, Logs +
@@ -39,13 +39,12 @@ page's.
     points (~130 TB), ~300B spans (~316 TB), ~1M custom metric series, ~100 users, ~400
     hosts; the Micromegas figure is ~$1,100/month.
 - `mkdocs/mkdocs.yml` lines 108–116: the `vs. SaaS Vendors` nav section, alphabetical.
-- `welcome/public/llms.txt` lines 71–77 link each vendor page with a one-line gloss; the list
+- `welcome/public/llms.txt` lines 72–78 link each vendor page with a one-line gloss; the list
   is not alphabetical.
 - `README.md` line 60 says "seven SaaS vendors".
 - `mkdocs/docs/when-to-use/index.md` line 182 lists the seven vendor names.
 - `mkdocs/docs/when-to-use/saas-vendors.md` line 11 keeps "*Last reviewed: October 2026*"
-  even after the Honeycomb page was added in December 2026, so the date tracks the Micromegas
-  figure and workload, not vendor-page edits.
+  even after the Honeycomb page was added in December 2026.
 - `build/check_docs_site.py` check 6 requires every on-site `llms.txt` link to resolve.
 
 ## Pricing (verified 2027-01-01)
@@ -156,7 +155,7 @@ differences`.
   | **Ratio** | **1×** | **~18× / ~62×** |
 
   One sentence underneath for the warm and hot alternatives (~27× and ~37× for logs and
-  metrics).
+  metrics) and for the 7-day-logs alternative (~$19,600, ~18×).
 - **`## Feature comparison`.** Four short subsections, in the Honeycomb page's shape, stating
   each gap in one line with the Micromegas status.
   - *Logz.io has, Micromegas doesn't*: a table with rows for Cloud SIEM; the in-app AI agent
@@ -191,7 +190,7 @@ differences`.
     `../when-to-use/index.md` for the general limits.
 - **`## Qualitative differences`.** Bullets in the other pages' style:
   - Cost driver: three meters on three rate cards, with retention past 7 days priced per GB
-    per day (90-day hot retention is ~3.4× the 7-day rate), against Micromegas's single
+    per day (90-day hot retention is ~3.7× the 7-day rate), against Micromegas's single
     infrastructure bill.
   - Platform philosophy: an OpenSearch-based SaaS with curated dashboards, cost-optimization
     tooling and AI agents, against a SQL lakehouse.
@@ -244,9 +243,11 @@ differences`.
 5. Grep for leftover "seven" vendor counts:
    `rg -n -i "seven (saas |commercial )?vendors" mkdocs/docs README.md welcome/public/llms.txt`
    — expected: no hits.
-6. Run `python3 -m pytest build/test_check_docs_site.py` and, with the built site assembled as
-   the publish workflow does, `python3 build/check_docs_site.py public_docs` (check 6 must see
-   the new `llms.txt` URL resolve).
+6. The PR's "Build Docs" job (`publish-docs.yml`, which triggers on `mkdocs/**` and
+   `welcome/**`) is the authoritative full-stage `check_docs_site.py` run, including check 6
+   over `llms.txt`; a partial local stage would fail for unrelated reasons. Locally confirm
+   only that the new `llms.txt` URL target exists in the built site
+   (`mkdocs/site/cost-comparisons/logzio/index.html`, already produced by step 4).
 
 ## Files to Modify
 
@@ -257,21 +258,6 @@ differences`.
 - `README.md`
 - `mkdocs/docs/when-to-use/index.md`
 - `CHANGELOG.md` (an Unreleased **Docs** entry, written by the `pr` stage)
-
-## Trade-offs
-
-- **Headline log retention: 90 days via the cold tier** rather than 7 days (what Grafana and
-  Datadog pages had to do, since they publish no extension rate). The methodology's 90-day
-  reference is reachable with published Logz.io prices, so the headline reaches it, and cold
-  is the cheapest published path, which favours the vendor. Warm and hot are shown next to it
-  so the reader can price a hotter tier.
-- **Subscription rates headline, consumption rates noted**: the subscription card is the one
-  coherent list rate card covering all three signals; the consumption card's per-GB trace
-  price ($0.30/GB/day) cannot be mixed with the per-span subscription price without making
-  the estimate hard to reconstruct. Both variants' totals are stated in one sentence.
-- **Feature comparison on the pricing page**, following the Honeycomb precedent, rather than
-  a separate page or omission: Logz.io's gaps (SIEM, AI agent, alerting, tiered storage) are
-  material to a reader choosing on cost.
 
 ## Documentation
 
@@ -311,6 +297,8 @@ Rendered output has to be eyeballed:
   estimate.
 - The hub's "*Last reviewed: October 2026*" line is left alone, matching the Honeycomb
   precedent: the date tracks the Micromegas figure and workload, not vendor-page edits.
+- The feature comparison lives on Logz.io's pricing page, following the Honeycomb precedent,
+  not a separate page.
 
 ## Open Questions
 
