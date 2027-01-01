@@ -296,6 +296,9 @@ Rendered output has to be eyeballed:
   precedent: the date tracks the Micromegas figure and workload, not vendor-page edits.
 - The feature comparison lives on Logz.io's pricing page, following the Honeycomb precedent,
   not a separate page.
+- Implementation: the `description:` front-matter value in `logzio.md` is quoted, because its
+  `90-day logs: 7 days hot` text makes an unquoted YAML scalar invalid, which silently drops the
+  page title and meta description from the built HTML.
 
 ## Open Questions
 
