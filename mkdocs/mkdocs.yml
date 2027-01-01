@@ -112,6 +112,7 @@ nav:
       - Elastic: cost-comparisons/elastic.md
       - Grafana Cloud: cost-comparisons/grafana.md
       - Honeycomb: cost-comparisons/honeycomb.md
+      - Logz.io: cost-comparisons/logzio.md
       - New Relic: cost-comparisons/newrelic.md
       - Splunk: cost-comparisons/splunk.md
     - Instrumentation Overhead: when-to-use/instrumentation-overhead.md

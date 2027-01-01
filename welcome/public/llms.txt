@@ -76,6 +76,7 @@ Site layout: `/` is the overview, `/docs/` the documentation, `/docs/blog/` the 
   - [vs. Dynatrace](https://micromegas.info/docs/cost-comparisons/dynatrace/): ~$25,400/month for logs and monitoring (custom metrics excluded), ~23× Micromegas; ~$95,300/month with traces, ~87×
   - [vs. Grafana Cloud](https://micromegas.info/docs/cost-comparisons/grafana/): ~$25,400/month for logs and metrics (30-day log retention only), ~23× Micromegas; ~$183,000/month with traces, ~167×
   - [vs. Honeycomb](https://micromegas.info/docs/cost-comparisons/honeycomb/): ~$82,800/month for logs and metrics (60-day event retention, Pro rate extrapolated), ~75× Micromegas; ~$930,300/month with traces (60-day, Pro rate extrapolated), ~846×
+  - [vs. Logz.io](https://micromegas.info/docs/cost-comparisons/logzio/): ~$20,300/month for logs and metrics (90-day logs: 7 days hot plus cold-tier retention), ~18× Micromegas; ~$68,400/month with traces (10-day trace retention), ~62×
 
 ## Engineering blog
 
