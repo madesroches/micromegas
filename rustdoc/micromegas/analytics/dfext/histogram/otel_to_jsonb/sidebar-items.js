@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["make_otel_histogram_to_jsonb_udf"]};

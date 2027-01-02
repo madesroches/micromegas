@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LockedDecision","SnapshotScope","StaleUnitPlan","UnitVerdict"],"fn":["decide_locked","judge_unit","needs_per_row_check","plan_stale_unit","plan_units","promotion_count_ranges","promotion_targets","rewritten_since","source_bytes","split_promotion","update_on_demand_view"],"struct":["Unit"]};

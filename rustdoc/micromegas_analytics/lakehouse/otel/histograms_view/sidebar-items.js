@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["histograms_processors"],"struct":["OtelHistogramsView","OtelHistogramsViewMaker"]};
